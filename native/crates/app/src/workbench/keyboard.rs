@@ -603,7 +603,7 @@ impl Workbench {
         }));
     }
 
-    fn leave_chord_mode(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn leave_chord_mode(&mut self, cx: &mut Context<Self>) {
         self.keybindings.chords.clear();
         // Dropping the task cancels it; it may be the task running this call, which ends right after.
         self.keybindings.chord_checker.take();
