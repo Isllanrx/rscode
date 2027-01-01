@@ -19,6 +19,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Alihkan Komentar Blok di Sekitar Baris"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Tidak dapat menyalin gambar ke papan klip."
+		},
 		"rscode/update": {
 			"downloadCanceled": "Unduhan dibatalkan",
 			"downloadFailed": "Tidak dapat mengunduh pembaruan: {0}",
@@ -144,6 +147,9 @@
 			"unsignedDetail": "Toko ini tidak menandatangani ekstensinya: ekstensi diinstal tanpa pemeriksaan tanda tangan, sehingga paket yang diubah di perjalanan atau di toko terinstal tanpa disadari.",
 			"urlPrompt": "Masukkan URL toko atau URL index.json yang ditandatangani",
 			"urlTaken": "Toko '{0}' memiliki URL ini."
+		},
+		"rscode/workbench/problems": {
+			"quickFixStale": "Perbaikan cepat tidak lagi tersedia karena diagnostik telah berubah."
 		},
 		"rscode/workbench/settingsImport": {
 			"command": "Impor dari VS Code (Stable atau Insiders), Cursor atau VSCodium...",
