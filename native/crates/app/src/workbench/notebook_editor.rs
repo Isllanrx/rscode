@@ -280,8 +280,8 @@ struct BackLayer {
     last_scroll: Value,
     /// `_getResourceRootsCache`, to which the bound kernel's extension folder is added.
     resource_roots: Vec<std::path::PathBuf>,
-    /// backLayerWebView.ts `_currentKernel` (its id) and `_preloadsCache` (webview URIs).
-    kernel: Option<String>,
+    /// backLayerWebView.ts `_currentKernel` (its host's start and its id) and `_preloadsCache` (webview URIs).
+    kernel: Option<(u32, String)>,
     preloaded: HashSet<String>,
 }
 
@@ -400,7 +400,9 @@ impl Workbench {
         let kernel = self.host.notebooks.kernels.matching(&model.view_type, notebook).1.cloned();
         let Some(view) = self.notebook_views.views.get_mut(&tab) else { return false };
         let Some(back_layer) = view.webview.as_mut() else { return false };
-        if back_layer.kernel == kernel.as_ref().map(|kernel| kernel.id.clone()) {
+        // backLayerWebView.ts compares kernel objects: one of a new host is another kernel, whatever its id.
+        let bound = kernel.as_ref().map(|kernel| (self.extension_host_starts, kernel.id.clone()));
+        if back_layer.kernel == bound {
             return true;
         }
         // A host restart clears the kernels first, so the old kernel's own list cannot tell.
@@ -408,7 +410,7 @@ impl Workbench {
             view.webview = None;
             return false;
         }
-        back_layer.kernel = kernel.as_ref().map(|kernel| kernel.id.clone());
+        back_layer.kernel = bound;
         let Some(kernel) = kernel else { return true };
         let mut roots = back_layer.resource_roots.clone();
         roots.extend(uri_parts(&kernel.extension_location).ok().and_then(|(scheme, path)| (scheme == "file" && path.is_absolute()).then_some(path)));

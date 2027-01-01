@@ -246,14 +246,8 @@ pub(crate) fn watch_app_quit(cx: &App) {
         if cx.windows().into_iter().any(|handle| handle.downcast::<Workbench>().is_some()) {
             save_windows_state(cx);
         }
-        let executor = cx.background_executor().clone();
-        async move {
-            // Keep the existing SQLite close semantics even if a database lock lasts longer than
-            // GPUI's shutdown timeout. Only the JSON retry waits on the background executor.
-            let state = executor.spawn(async { storage::state::flush_all() });
-            storage::flush_databases();
-            state.await;
-        }
+        // Blocks past GPUI's 200 ms shutdown timeout: WM_ENDSESSION exits the process right after.
+        async { storage::flush_all() }
     }).detach();
 }
 
