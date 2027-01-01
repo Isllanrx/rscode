@@ -149,8 +149,7 @@ impl Workbench {
             let setting = |_: &Path, key: &str| settings.get_value(Some(key), &Overrides { resource: root, ..Overrides::default() }).unwrap_or(Value::Null);
             let expression = expression_for(&setting, root);
             let has_absolute_path = expression.keys().any(|key| key.starts_with('/'));
-            // queryBuilder.ts `ignorePathCasing`: macOS and Windows ignore path case in file/search excludes.
-            (files::glob::parse_exclude_expression(&expression, files::glob::Options { ignore_case: !cfg!(target_os = "linux"), ..Default::default() }), has_absolute_path)
+            (files::glob::parse_exclude_expression(&expression, files::glob::Options::default()), has_absolute_path)
         };
         let folder_matchers: Vec<_> = workspace.iter().flat_map(|workspace| &workspace.folders).map(|folder| matcher_for(Some(folder.fs_path()))).collect();
         let global_matcher = matcher_for(None);

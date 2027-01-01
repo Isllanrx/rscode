@@ -113,7 +113,7 @@ pub fn resolve_resources_for_search_includes(resources: &[PathBuf], workspace: &
         let folder_path = match workspace.single_folder {
             true => relative(workspace.folders[0].path, resource).filter(|path| !path.is_empty()).map(|path| format!("./{path}")),
             false => {
-                let owning = workspace.folders.iter().filter(|folder| relative(folder.path, resource).is_some()).max_by_key(|folder| folder.path.as_os_str().len());
+                let owning = workspace.folders.iter().filter(|folder| relative(folder.path, resource).is_some()).max_by_key(|folder| folder.path.components().count());
                 owning.map(|folder| match workspace.folders.iter().filter(|other| other.name == folder.name).count() == 1 {
                     true => match relative(folder.path, resource).unwrap_or_default() {
                         rest if rest.is_empty() => format!("./{}", folder.name),
@@ -317,5 +317,9 @@ mod windows_tests {
         assert_eq!(query.folder_queries.len(), 1);
         assert_eq!(query.folder_queries[0].include_pattern.as_ref().unwrap().keys().collect::<Vec<_>>(), ["src/Main.rs"]);
         assert_eq!(resolve_resources_for_search_includes(&[PathBuf::from(r"c:\repo\src\Main.rs")], &workspace), ["./src/Main.rs"]);
+
+        let folders = [WorkspaceFolder { path: Path::new(r"\\?\C:\repo"), name: "repo" }, WorkspaceFolder { path: Path::new(r"C:\repo\x"), name: "x" }];
+        let workspace = Workspace { folders: &folders, single_folder: false, home: None };
+        assert_eq!(resolve_resources_for_search_includes(&[PathBuf::from(r"C:\repo\x")], &workspace), ["./x"]);
     }
 }

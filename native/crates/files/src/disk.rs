@@ -329,18 +329,10 @@ impl FileSystem for Disk {
             return context.delete(target).map_err(|err| provider_error(UNKNOWN, err.to_string()));
         }
         let is_dir = std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_dir());
-        let remove = |path: &Path| match (is_dir, recursive) {
-            (true, true) => std::fs::remove_dir_all(path),
-            (true, false) => std::fs::remove_dir(path),
-            (false, _) => std::fs::remove_file(path),
-        };
-        let removed = match remove(target) {
-            #[cfg(windows)]
-            Err(ref err) if err.kind() == ErrorKind::PermissionDenied => {
-                clear_readonly_windows(target, is_dir && recursive);
-                remove(target)
-            }
-            result => result,
+        let removed = match (is_dir, recursive) {
+            (true, true) => std::fs::remove_dir_all(target),
+            (true, false) => std::fs::remove_dir(target),
+            (false, _) => std::fs::remove_file(target),
         };
         removed.map_err(|err| io_error(err, if is_dir { "rmdir" } else { "unlink" }, target))
     }
@@ -377,24 +369,6 @@ impl crate::operations::WorkingCopyFiles for Disk {
 
     fn empty_file(&mut self, _: &Resource) -> Vec<u8> {
         Vec::new()
-    }
-}
-
-#[cfg(windows)]
-fn clear_readonly_windows(path: &Path, recursive: bool) {
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        let mut permissions = metadata.permissions();
-        if permissions.readonly() {
-            permissions.set_readonly(false);
-            let _ = std::fs::set_permissions(path, permissions);
-        }
-        if recursive && metadata.is_dir() && !metadata.file_type().is_symlink() {
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    clear_readonly_windows(&entry.path(), true);
-                }
-            }
-        }
     }
 }
 
