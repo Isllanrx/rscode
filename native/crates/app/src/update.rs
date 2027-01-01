@@ -109,6 +109,10 @@ fn apply_curl_proxy(
         }
         CurlProxy::UseEnv => {}
     }
+    // WinHTTP already applied the bypass list, and an inherited one wins over curl's `--proxy`.
+    for key in ["no_proxy", "NO_PROXY"] {
+        command.env_remove(key);
+    }
     proxy_authorization.map(|auth| attach_proxy_authorization(command, auth)).transpose()
 }
 
@@ -797,7 +801,7 @@ where
     let name = if cfg!(windows) { format!("{}Setup-{}.exe", crate::product::name_short(), update.version) } else { "update.zip".to_owned() };
     let (zip, headers) = (staging.join(name), staging.join("headers"));
     curl_cmd.command.args(["-fsSL", "--max-time", "3600", "-D"]).arg(&headers).arg("-o").arg(&zip).arg("--url").arg(&update.url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let (mut curl, _job) = exthost::BackgroundJob::spawn_leaf(&mut curl_cmd.command)?;
+    let (mut curl, job) = exthost::BackgroundJob::spawn_leaf(&mut curl_cmd.command)?;
     let status = loop {
         cx.background_executor().timer(PROGRESS_INTERVAL).await;
         if let Some(status) = curl.try_wait()? {
@@ -806,8 +810,12 @@ where
         let downloaded = std::fs::metadata(&zip).map_or(0, |metadata| metadata.len());
         let total = content_length(&std::fs::read_to_string(&headers).unwrap_or_default());
         if !this.update(cx, |this, cx| this.set_progress(attempt, downloaded, total, cx))? {
-            let _ = curl.kill();
-            let _ = curl.wait();
+            cx.background_spawn(async move {
+                let _job = job;
+                let _ = curl.kill();
+                let _ = curl.wait();
+            })
+            .await;
             bail!(localize_args("rscode/update#downloadCanceled", "The download was cancelled", &[]));
         }
     };
@@ -874,6 +882,18 @@ mod win_tests {
         let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert!(args.ends_with(&["--noproxy", "*"]));
         assert!(!args.contains(&"--proxy") && !args.contains(&"-K"));
+    }
+
+    #[test]
+    fn a_selected_proxy_ignores_the_inherited_bypass_list() {
+        let url = "https://example.invalid/feed";
+        for proxy_variable in [None, Some("HTTPS_PROXY"), Some("HTTP_PROXY")] {
+            let mut command = std::process::Command::new(super::CURL);
+            command.env("no_proxy", "example.invalid").env("NO_PROXY", "example.invalid");
+            let env = |key: &str| (Some(key) == proxy_variable).then(|| "http://proxy.corp:8080".to_owned());
+            super::apply_curl_proxy(&mut command, url, "PROXY proxy.corp:8080", Some("http://proxy.corp:8080"), None, &env).unwrap();
+            assert!(command.get_envs().filter(|(name, _)| name.eq_ignore_ascii_case("no_proxy")).all(|(_, value)| value.is_none()), "{proxy_variable:?}");
+        }
     }
 
     #[test]

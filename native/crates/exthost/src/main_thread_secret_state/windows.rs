@@ -1,12 +1,11 @@
 //! The secrets in Windows Credential Manager with keytar's layout: a generic credential whose target is
 //! `<service>/<account>`, user name the account and blob the UTF-8 secret.
 
-use std::fmt::Write as _;
+use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sha2::Digest;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 #[cfg(not(test))]
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
 use windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE;
@@ -14,7 +13,6 @@ use windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE;
 use windows_sys::Win32::Security::Credentials::{
     CRED_PERSIST_ENTERPRISE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject};
 
 // Keep even the MainThreadSecretState end-to-end test off the user's Credential Manager.
 #[cfg(test)]
@@ -99,51 +97,19 @@ fn get_with(service: &str, account: &str, mut read: impl FnMut(&str) -> Result<O
     unreachable!("loop always returns on or before MAX_READ_RETRIES")
 }
 
-fn secret_mutex_name(service: &str, account: &str) -> String {
-    let normalized = format!("{service}/{account}").to_lowercase();
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(normalized.as_bytes());
-    let mut name = String::from(r"Local\rscode-secret-");
-    for byte in hasher.finalize() {
-        let _ = write!(&mut name, "{byte:02x}");
-    }
-    name
+fn mutation_lock_path() -> Result<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+    Ok(PathBuf::from(local_app_data).join(crate::product_name()).join("secrets.lock"))
 }
 
-/// Cross-window and cross-process named mutex serializing `set` and `delete` per `(service, account)`.
-struct SecretMutationGuard {
-    handle: HANDLE,
-}
-
-impl SecretMutationGuard {
-    fn lock(service: &str, account: &str) -> Result<Self> {
-        let name = wide(&secret_mutex_name(service, account));
-        // SAFETY: `name` is NUL-terminated UTF-16, alive for the call; null security attributes use default DACL.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err(Error::last_os_error());
-        }
-        // SAFETY: `handle` is the valid mutex handle created or opened above.
-        let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
-        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-            Ok(Self { handle })
-        } else {
-            let error = Error::last_os_error();
-            // SAFETY: `handle` was not acquired and is closed once here.
-            unsafe { CloseHandle(handle) };
-            Err(error)
-        }
-    }
-}
-
-impl Drop for SecretMutationGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.handle` is owned by this guard and held by the calling thread; released and closed once.
-        unsafe {
-            ReleaseMutex(self.handle);
-            CloseHandle(self.handle);
-        }
-    }
+/// Held by `set` and `delete`. A file, because a `Local\` mutex does not reach the user's other logon sessions, which
+/// share the credentials.
+fn lock_mutations() -> Result<File> {
+    let path = mutation_lock_path()?;
+    std::fs::create_dir_all(path.parent().expect("the lock file is in a folder"))?;
+    let file = File::options().create(true).truncate(false).write(true).open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// Stores secrets up to `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2560 bytes) directly, and chunks larger secrets across
@@ -161,7 +127,7 @@ fn set_locked_with(
     write: impl FnMut(&str, &str, Option<&str>, &[u8]) -> Result<()>,
     delete: impl FnMut(&str) -> Result<bool>,
 ) -> Result<()> {
-    let _guard = SecretMutationGuard::lock(service, account)?;
+    let _lock = lock_mutations()?;
     set_with(service, account, value, read, write, delete)
 }
 
@@ -223,7 +189,7 @@ fn delete_locked_with(
     mut read: impl FnMut(&str) -> Result<Option<(Option<ChunkHeader>, Vec<u8>)>>,
     mut delete: impl FnMut(&str) -> Result<bool>,
 ) -> Result<bool> {
-    let _guard = SecretMutationGuard::lock(service, account)?;
+    let _lock = lock_mutations()?;
     let primary = format!("{service}/{account}");
     let Some((chunks, _)) = read(&primary)? else {
         return Ok(false);
@@ -364,6 +330,7 @@ unsafe fn from_wide(text: *const u16) -> String {
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
 }
 
+#[cfg(not(test))]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -645,11 +612,18 @@ mod tests {
     }
 
     #[test]
-    fn case_variant_concurrent_chunked_writes_share_mutex_and_leave_no_orphan_chunks() {
+    fn another_handle_cannot_take_the_mutation_lock_while_it_is_held() {
+        let held = lock_mutations().unwrap();
+        let other = File::options().write(true).open(mutation_lock_path().unwrap()).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(held);
+        other.lock().unwrap();
+    }
+
+    #[test]
+    fn case_variant_concurrent_chunked_writes_share_the_lock_and_leave_no_orphan_chunks() {
         let store: MockStore = Arc::new(Mutex::new(HashMap::new()));
         let service = format!("RSCodeCaseVariantDelete-{}", std::process::id());
-        assert_eq!(secret_mutex_name(&service, "Token"), secret_mutex_name(&service, "token"));
-        assert_eq!(secret_mutex_name(&service.to_uppercase(), "Token"), secret_mutex_name(&service.to_lowercase(), "token"));
 
         let value_a = "A".repeat(CRED_MAX_CREDENTIAL_BLOB_SIZE as usize + 1);
         let value_b = "B".repeat(CRED_MAX_CREDENTIAL_BLOB_SIZE as usize + 1);
