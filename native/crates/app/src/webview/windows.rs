@@ -199,6 +199,11 @@ impl Host {
         }
         #[cfg(test)]
         if self.hwnd.is_invalid() {
+            if self.owner.get().is_some() && self.test_window.get().is_none() && !self.belongs_to(window) {
+                self.release_keyboard();
+                self.placed.set(false);
+                self.bind_window(window);
+            }
             return self.belongs_to(window);
         }
         if self.owner.get() == Some(window.window_handle()) {
@@ -370,6 +375,19 @@ impl Host {
         let parent = self.parent.get();
         // SAFETY: query this live child, including through a notebook clip.
         self.owner.get() == Some(window.window_handle()) && parent == gpui_hwnd(window) && unsafe { GetAncestor(self.hwnd, GA_ROOT) } == parent
+    }
+
+    /// A handoff may take focus from GPUI, never from another native child.
+    pub(crate) fn can_receive_window_focus(&self, window: &Window) -> bool {
+        if !self.placed.get() || self.menu_clip.blocked.get() || self.menu_clip.hidden.get() || !self.belongs_to(window) {
+            return false;
+        }
+        #[cfg(test)]
+        if self.test_keyboard.is_some() {
+            return true;
+        }
+        // SAFETY: compare the calling thread's focused HWND with this live child's root.
+        self.in_foreground() && (self.has_keyboard() || unsafe { GetFocus() } == self.parent.get())
     }
 
     fn parent_window(&self) -> Option<HWND> {
@@ -652,7 +670,9 @@ impl Native {
         }
         #[cfg(test)]
         if let Some(keyboard) = &self.host.test_keyboard {
-            keyboard.set(true);
+            if !keyboard.replace(true) && let Some(generation) = self.host.focus_request() {
+                self.host.got_focus(generation);
+            }
             return;
         }
         if self.has_keyboard() {
@@ -722,6 +742,10 @@ struct PasteTarget {
 }
 
 impl Webview {
+    pub(crate) fn is_ready(&self) -> bool {
+        self.pending.is_none()
+    }
+
     #[cfg(test)]
     pub(crate) fn for_event_test(id: &str, window: &Window, events: futures::channel::mpsc::UnboundedSender<super::WebviewEvent>) -> Self {
         let mut page = Self::for_focus_test(id, Rc::default(), Rc::new(Cell::new(true)));
@@ -1160,6 +1184,7 @@ fn respond(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResour
 pub fn place(view: &View, window: &Window, bounds: Bounds<Pixels>, _cx: &mut gpui::App) {
     #[cfg(test)]
     if view.hwnd.is_invalid() {
+        view.placed.set(view.belongs_to(window) && !bounds.is_empty());
         return;
     }
     if view.reattach(view.hwnd, window) && view.move_to(physical(window, bounds)) {

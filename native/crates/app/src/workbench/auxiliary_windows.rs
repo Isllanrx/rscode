@@ -229,6 +229,12 @@ impl Workbench {
         if matches!(transfer, Transfer::MoveEditor | Transfer::CopyEditor) && self.editors.active().is_none() {
             return;
         }
+        #[cfg(windows)]
+        let moving = if matches!(transfer, Transfer::MoveEditor | Transfer::MoveGroup) {
+            self.moving_webview(window, cx)
+        } else {
+            None
+        };
         // Copying or opening an empty window leaves the source editors where they are; only a move ends their drags.
         if matches!(transfer, Transfer::MoveEditor | Transfer::MoveGroup) {
             self.cancel_pointer_drags_for_group(source, cx);
@@ -272,6 +278,10 @@ impl Workbench {
         self.auxiliary_windows.windows.last_mut().expect("created above").focus_scrolled = empty;
         self.close_group_if_empty(source, cx);
         self.editors_changed(cx);
+        #[cfg(windows)]
+        if let Some(page) = moving {
+            self.focus_moved_webview(group, page, cx);
+        }
         self.resolve_custom_editors(cx);
     }
 
@@ -422,7 +432,13 @@ impl Workbench {
     /// Closes the windows of the parts that went.
     pub(super) fn close_auxiliary_windows_of_closed_parts(&mut self, cx: &mut Context<Self>) {
         for handle in std::mem::take(&mut self.auxiliary_windows.closing) {
-            cx.defer(move |cx| drop(handle.update(cx, |_, window, _| window.remove_window())));
+            #[cfg(windows)]
+            let workbench = cx.weak_entity();
+            cx.defer(move |cx| {
+                #[cfg(windows)]
+                let _ = workbench.update(cx, |workbench, cx| workbench.transfer_closing_webviews(handle.into(), cx));
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
         }
     }
 
