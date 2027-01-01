@@ -92,11 +92,17 @@ impl UserExtensions {
     /// without that editor's `__metadata`.
     pub fn install_folder(&self, folder: &Path) -> anyhow::Result<ScannedExtension> {
         let manifest_file = folder.join("package.json");
+        if !manifest_file.canonicalize()?.starts_with(folder.canonicalize()?) {
+            bail!("extension manifest points outside its folder");
+        }
         let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_file).with_context(|| format!("reading {}", manifest_file.display()))?)?;
         manifest.as_object_mut().context("package.json is not an object")?.remove("__metadata");
         self.install(&manifest, None, |temp| {
             copy_folder(folder, temp)?;
-            Ok(std::fs::write(temp.join("package.json"), serde_json::to_vec(&manifest)?)?)
+            // The import may have copied a link. Always serialize into a fresh regular file.
+            let file = temp.join("package.json");
+            std::fs::remove_file(&file)?;
+            Ok(serde_json::to_writer(std::fs::File::create_new(file)?, &manifest)?)
         })
     }
 
@@ -190,11 +196,14 @@ impl UserExtensions {
         match gallery {
             None => {
                 // Installing a VSIX always replaces the folder of the same version, installed or marked as removed.
-                self.unset_for_removal(&key)?;
-                if location.exists() {
-                    delete_folder(&location).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(manifest)))?;
-                }
-                self.extract(fill, &location)?;
+                // Finish copying and checking links before retiring a working installation.
+                self.extract(fill, &location, || {
+                    self.unset_for_removal(&key)?;
+                    if location.exists() {
+                        delete_folder(&location).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(manifest)))?;
+                    }
+                    Ok(())
+                })?;
             }
             Some(gallery) => {
                 let has_pre_release = existing.is_some_and(|existing| existing["metadata"]["hasPreReleaseVersion"] == true);
@@ -233,10 +242,12 @@ impl UserExtensions {
                 if !(was_removed && !zed && !registry || installed)
                     || !is_extension_folder(&location)
                 {
-                    if location.exists() {
-                        delete_folder(&location)?;
-                    }
-                    self.extract(fill, &location)?;
+                    self.extract(fill, &location, || {
+                        if location.exists() {
+                            delete_folder(&location)?;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -448,7 +459,7 @@ impl UserExtensions {
 
     /// `extractUserExtension`: into a `.<id>` folder first, `__metadata` written, then renamed into place. A Zed
     /// package keeps `__metadata` in `__metadata.json`, as it has no package.json.
-    fn extract(&self, fill: impl FnOnce(&Path) -> anyhow::Result<()>, location: &Path) -> anyhow::Result<()> {
+    fn extract(&self, fill: impl FnOnce(&Path) -> anyhow::Result<()>, location: &Path, before_publish: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let temp = self.folder.join(format!(".{}", unique_suffix()));
         std::fs::create_dir_all(&temp)?;
         let extracted = fill(&temp).and_then(|()| {
@@ -462,6 +473,7 @@ impl UserExtensions {
                 installed(&mut metadata);
                 std::fs::write(temp.join(zed_manifest::METADATA_FILE), serde_json::to_vec_pretty(&metadata)?)?;
                 zed_manifest::scan(&temp)?;
+                before_publish()?;
                 return Ok(std::fs::rename(&temp, location)?);
             }
             let manifest_file = temp.join("package.json");
@@ -470,6 +482,7 @@ impl UserExtensions {
             let mut text = Vec::new();
             manifest.serialize(&mut serde_json::Serializer::with_formatter(&mut text, serde_json::ser::PrettyFormatter::with_indent(b"\t")))?;
             std::fs::write(&manifest_file, text)?;
+            before_publish()?;
             Ok(std::fs::rename(&temp, location)?)
         });
         if extracted.is_err() {
@@ -699,67 +712,82 @@ fn delete_folder(location: &Path) -> anyhow::Result<()> {
     Ok(std::fs::remove_dir_all(renamed)?)
 }
 
-/// Symbolic links are copied as links; on Windows without symlink privileges (`ERROR_PRIVILEGE_NOT_HELD`),
-/// existing targets fall back to copying the dereferenced file or folder.
+/// Preserve links where possible. If Windows cannot create one, only materialize
+/// a target inside the extension. Never follow a second link in that subtree.
 fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
+    copy_folder_entries(Some(from), from, to)
+}
+
+fn copy_folder_entries(root: Option<&Path>, from: &Path, to: &Path) -> anyhow::Result<()> {
     for child in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
         let child = child?;
         let child_path = child.path();
         let target = to.join(child.file_name());
         let kind = child.file_type()?;
         if kind.is_symlink() {
-            copy_symlink(&child_path, &target)?;
-        } else if kind.is_dir() {
-            std::fs::create_dir_all(&target)?;
-            copy_folder(&child_path, &target)?;
+            let origin = root.context("cannot follow a nested link in a copied extension folder")?;
+            copy_symlink(origin, &child_path, &target)?;
         } else {
-            std::fs::copy(&child_path, &target)?;
+            // Directory junctions and other reparse points can lead out of a
+            // materialized subtree without being reported as symbolic links.
+            #[cfg(windows)]
+            if kind.is_dir() || root.is_none() {
+                use std::os::windows::fs::MetadataExt;
+                if child.metadata()?.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    bail!("cannot follow a reparse point in a copied extension folder");
+                }
+            }
+            if kind.is_dir() {
+                std::fs::create_dir_all(&target)?;
+                copy_folder_entries(root, &child_path, &target)?;
+            } else {
+                std::fs::copy(&child_path, &target)?;
+            }
         }
     }
     Ok(())
 }
 
-fn copy_symlink(source: &Path, target: &Path) -> anyhow::Result<()> {
+#[cfg(unix)]
+fn copy_symlink(_root: &Path, source: &Path, target: &Path) -> anyhow::Result<()> {
+    Ok(std::os::unix::fs::symlink(std::fs::read_link(source)?, target)?)
+}
+
+#[cfg(windows)]
+fn copy_symlink(root: &Path, source: &Path, target: &Path) -> anyhow::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
     let link = std::fs::read_link(source)?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(link, target)?;
-    #[cfg(windows)]
-    {
-        let result = match source.is_dir() {
-            true => std::os::windows::fs::symlink_dir(&link, target),
-            false => std::os::windows::fs::symlink_file(&link, target),
-        };
-        if let Err(error) = result {
-            if !is_privilege_not_held_on(&error, true) {
-                return Err(error.into());
-            }
-            if !copy_dereferenced_entry(source, target)? {
-                return Err(error.into());
-            }
-        }
+    let result = if std::fs::symlink_metadata(source)?.file_type().is_symlink_dir() {
+        std::os::windows::fs::symlink_dir(&link, target)
+    } else {
+        std::os::windows::fs::symlink_file(&link, target)
+    };
+    finish_symlink(root, source, target, result)
+}
+
+/// Only ERROR_PRIVILEGE_NOT_HELD permits the fallback. Resolve the real link
+/// before copying anything and use that resolved path throughout the copy.
+#[cfg(any(windows, test))]
+fn finish_symlink(root: &Path, source: &Path, target: &Path, result: std::io::Result<()>) -> anyhow::Result<()> {
+    let Err(error) = result else { return Ok(()) };
+    if error.raw_os_error() != Some(1314) {
+        return Err(error.into());
+    }
+    let resolved = source.canonicalize()?;
+    let parent = source.parent().context("extension link without a parent")?.canonicalize()?;
+    let destination = target.parent().context("extension copy without a parent")?.canonicalize()?;
+    if !resolved.starts_with(root.canonicalize()?) || parent.starts_with(&resolved) || destination.starts_with(&resolved) {
+        bail!("extension link points outside the extension or back to an ancestor");
+    }
+    if resolved.is_dir() {
+        std::fs::create_dir(target)?;
+        copy_folder_entries(None, &resolved, target)?;
+    } else if resolved.is_file() {
+        std::fs::copy(resolved, target)?;
+    } else {
+        bail!("extension link does not name a regular file or directory");
     }
     Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn is_privilege_not_held_on(error: &std::io::Error, windows: bool) -> bool {
-    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-    windows && error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
-}
-
-/// Copies a dereferenced file or directory when Windows lacks symlink creation privileges; returns `false` if broken.
-#[cfg(any(windows, test))]
-fn copy_dereferenced_entry(source: &Path, target: &Path) -> anyhow::Result<bool> {
-    if source.is_dir() {
-        std::fs::create_dir_all(target)?;
-        copy_folder(source, target)?;
-        return Ok(true);
-    }
-    if source.is_file() {
-        std::fs::copy(source, target)?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 fn folder_size(folder: &Path) -> u64 {
@@ -791,32 +819,51 @@ mod unit_tests {
     use super::*;
 
     #[test]
-    fn recognizes_windows_privilege_not_held_error() {
-        let err = std::io::Error::from_raw_os_error(1314);
-        assert!(is_privilege_not_held_on(&err, true));
-        assert!(!is_privilege_not_held_on(&err, false));
-        assert!(!is_privilege_not_held_on(&std::io::Error::from_raw_os_error(5), true));
-    }
-
-    #[test]
-    fn copy_dereferenced_entry_copies_files_and_folders() {
-        let root = std::env::temp_dir().join(format!("rscode-ext-mgmt-deref-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let src_dir = root.join("src-dir");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::write(src_dir.join("nested.txt"), b"ok").unwrap();
-        let src_file = root.join("src-file.txt");
-        std::fs::write(&src_file, b"hello").unwrap();
-
-        let dst_dir = root.join("dst-dir");
-        assert!(copy_dereferenced_entry(&src_dir, &dst_dir).unwrap());
-        assert_eq!(std::fs::read(dst_dir.join("nested.txt")).unwrap(), b"ok");
-
-        let dst_file = root.join("dst-file.txt");
-        assert!(copy_dereferenced_entry(&src_file, &dst_file).unwrap());
-        assert_eq!(std::fs::read(&dst_file).unwrap(), b"hello");
-
-        assert!(!copy_dereferenced_entry(&root.join("missing"), &root.join("unused")).unwrap());
-        let _ = std::fs::remove_dir_all(&root);
+    fn symlink_privilege_fallback_stays_in_the_extension_and_rejects_cycles() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
+        let root = std::env::temp_dir().join(format!("rscode-ext-links-{}", unique_suffix()));
+        let source = root.join("extension");
+        let target = root.join("destination");
+        std::fs::create_dir_all(source.join("lib")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(source.join("lib/file"), "ok").unwrap();
+        std::fs::write(root.join("outside"), "outside").unwrap();
+        // Exercise the fallback on a resolved path even if this account cannot
+        // create the real links used in the traversal cases below.
+        let injected = |result| finish_symlink(&source, &source.join("lib/file"), &target.join("plain"), result);
+        assert!(injected(Err(std::io::Error::from_raw_os_error(5))).is_err());
+        assert!(!target.join("plain").exists());
+        injected(Err(std::io::Error::from_raw_os_error(1314))).unwrap();
+        assert_eq!(std::fs::read(target.join("plain")).unwrap(), b"ok");
+        let link = link_file(Path::new("lib").join("file"), source.join("file-link"));
+        #[cfg(windows)]
+        if link.as_ref().is_err_and(|error| error.raw_os_error() == Some(1314)) {
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        link.unwrap();
+        link_dir("lib", source.join("dir-link")).unwrap();
+        link_file(Path::new("..").join("outside"), source.join("external")).unwrap();
+        link_dir(".", source.join("ancestor")).unwrap();
+        link_file("missing", source.join("broken")).unwrap();
+        let copy = |name: &str, code| finish_symlink(&source, &source.join(name), &target.join(name), Err(std::io::Error::from_raw_os_error(code)));
+        assert!(copy("file-link", 5).is_err(), "access denied does not allow fallback");
+        assert!(!target.join("file-link").exists());
+        copy("file-link", 1314).unwrap();
+        copy("dir-link", 1314).unwrap();
+        assert_eq!(std::fs::read(target.join("file-link")).unwrap(), b"ok");
+        assert_eq!(std::fs::read(target.join("dir-link/file")).unwrap(), b"ok");
+        for name in ["external", "ancestor", "broken"] {
+            assert!(copy(name, 1314).is_err(), "{name}");
+            assert!(!target.join(name).exists());
+        }
+        link_dir("..", source.join("lib/back")).unwrap();
+        link_dir("lib", source.join("cycle")).unwrap();
+        assert!(copy("cycle", 1314).is_err());
+        assert!(!target.join("cycle/back").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

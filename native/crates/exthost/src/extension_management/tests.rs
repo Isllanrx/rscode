@@ -67,6 +67,37 @@ fn installs_another_editors_extension_folder_without_its_metadata() {
 }
 
 #[test]
+fn failed_folder_copy_preserves_the_installed_version() {
+    let fixture = Fixture::new("rejected-copy");
+    let installed = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let script = installed.location.join("main.js");
+    let original = std::fs::read(&script).unwrap();
+    let manifest = serde_json::from_slice(&std::fs::read(installed.location.join("package.json")).unwrap()).unwrap();
+    let result = fixture.extensions.install(&manifest, None, |temp| {
+        std::fs::write(temp.join("main.js"), "incomplete")?;
+        bail!("extension link points outside the extension");
+    });
+    assert!(result.is_err_and(|error| error.to_string().contains("extension link")));
+    assert_eq!(std::fs::read(script).unwrap(), original);
+    assert_eq!(fixture.profile_ids(), [("port.sample".to_owned(), "port.sample-1.0.0".to_owned())]);
+}
+
+#[cfg(unix)]
+#[test]
+fn importing_a_linked_manifest_keeps_the_source_unchanged() {
+    let fixture = Fixture::new("linked-manifest");
+    let folder = fixture.root.join("source");
+    std::fs::create_dir(&folder).unwrap();
+    let manifest = json!({ "name": "Sample", "publisher": "Port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" }, "__metadata": { "source": "gallery" } }).to_string();
+    let source = folder.join("manifest.json");
+    std::fs::write(&source, &manifest).unwrap();
+    std::os::unix::fs::symlink(&source, folder.join("package.json")).unwrap();
+    let installed = fixture.extensions.install_folder(&folder).unwrap();
+    assert_eq!(std::fs::read_to_string(source).unwrap(), manifest);
+    assert!(!installed.location.join("package.json").is_symlink());
+}
+
+#[test]
 fn keeps_double_spaces_in_manifest_strings() {
     let fixture = Fixture::new("spaces");
     let manifest = json!({ "name": "sample", "publisher": "port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" }, "description": "a  b" }).to_string();
