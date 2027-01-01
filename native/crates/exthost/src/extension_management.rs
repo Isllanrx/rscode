@@ -3,7 +3,8 @@
 //! tasks of a VSIX (`InstallExtensionInProfileTask`, `UninstallExtensionInProfileTask`).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -21,6 +22,7 @@ use crate::settings_file_system::{schema_changes, schema_contents};
 use crate::targz::Package;
 use crate::zed_manifest;
 use crate::zip::Archive;
+use crate::{Waker, WakingSender};
 
 /// `DELETED_FOLDER_POSTFIX`.
 const DELETED_FOLDER_POSTFIX: &str = ".vsctmp";
@@ -91,14 +93,22 @@ impl UserExtensions {
     /// An extension folder of another editor (port feature, the settings import): copied as a VSIX is extracted,
     /// without that editor's `__metadata`.
     pub fn install_folder(&self, folder: &Path) -> anyhow::Result<ScannedExtension> {
-        let manifest_file = folder.join("package.json");
-        if !manifest_file.canonicalize()?.starts_with(folder.canonicalize()?) {
+        self.install_folder_with(folder, create_symlink)
+    }
+
+    fn install_folder_with(&self, folder: &Path, create_link: CreateLink) -> anyhow::Result<ScannedExtension> {
+        let root = folder.canonicalize()?;
+        let manifest_file = root.join("package.json").canonicalize()?;
+        if !manifest_file.starts_with(&root) {
             bail!("extension manifest points outside its folder");
         }
         let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_file).with_context(|| format!("reading {}", manifest_file.display()))?)?;
         manifest.as_object_mut().context("package.json is not an object")?.remove("__metadata");
         self.install(&manifest, None, |temp| {
-            copy_folder(folder, temp)?;
+            if temp.canonicalize()?.starts_with(&root) {
+                bail!("cannot copy an extension into itself");
+            }
+            copy_folder_entries(Some((&root, create_link)), &root, temp)?;
             // The import may have copied a link. Always serialize into a fresh regular file.
             let file = temp.join("package.json");
             std::fs::remove_file(&file)?;
@@ -461,7 +471,8 @@ impl UserExtensions {
     /// package keeps `__metadata` in `__metadata.json`, as it has no package.json.
     fn extract(&self, fill: impl FnOnce(&Path) -> anyhow::Result<()>, location: &Path, before_publish: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let temp = self.folder.join(format!(".{}", unique_suffix()));
-        std::fs::create_dir_all(&temp)?;
+        std::fs::create_dir_all(&self.folder)?;
+        std::fs::create_dir(&temp)?;
         let extracted = fill(&temp).and_then(|()| {
             let size = folder_size(&temp);
             let installed = |metadata: &mut Value| {
@@ -478,7 +489,11 @@ impl UserExtensions {
             }
             let manifest_file = temp.join("package.json");
             let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_file)?)?;
-            installed(manifest.as_object_mut().context("package.json is not an object")?.entry("__metadata").or_insert(json!({})));
+            let metadata = manifest.as_object_mut().context("package.json is not an object")?.entry("__metadata").or_insert(json!({}));
+            if !metadata.is_object() && !metadata.is_null() {
+                bail!("The __metadata of package.json is not an object.");
+            }
+            installed(metadata);
             let mut text = Vec::new();
             manifest.serialize(&mut serde_json::Serializer::with_formatter(&mut text, serde_json::ser::PrettyFormatter::with_indent(b"\t")))?;
             std::fs::write(&manifest_file, text)?;
@@ -573,29 +588,12 @@ impl WindowExtensions {
     /// Runs `job` on disk, then `_deltaExtensions`: the configuration extension point, then the host.
     /// Answers the running extensions afterwards; an extension that already activated stays until a restart.
     pub fn run(&mut self, session: &mut Session, job: Job) -> anyhow::Result<Vec<ScannedExtension>> {
-        let (mut to_add, to_remove) = match job {
-            Job::InstallVsix(vsix) => {
-                let installed = self.user.install_vsix(&vsix)?;
-                let id = installed.id.clone();
-                (vec![installed], vec![id])
-            }
-            Job::InstallGallery(vsix, gallery) => {
-                let installed = self.user.install_gallery(&vsix, &gallery)?;
-                let id = installed.id.clone();
-                (vec![installed], vec![id])
-            }
-            Job::InstallFolder(folder) => {
-                let installed = self.user.install_folder(&folder)?;
-                let id = installed.id.clone();
-                (vec![installed], vec![id])
-            }
-            Job::Uninstall(id) => {
-                self.user.uninstall(&id)?;
-                let builtin = self.builtins.iter().find(|builtin| builtin.id.eq_ignore_ascii_case(&id)).cloned();
-                (builtin.into_iter().collect(), vec![id])
-            }
-            Job::Delta(to_add, to_remove) => (to_add, to_remove),
-        };
+        let (to_add, to_remove) = run_on_disk(&self.user, &self.builtins, job)?;
+        self.apply(session, to_add, to_remove)
+    }
+
+    /// The part of `run` after the disk: the extensions to start and the ids to stop reach the host.
+    pub fn apply(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, to_remove: Vec<String>) -> anyhow::Result<Vec<ScannedExtension>> {
         self.proposed_api.update_enabled_api_proposals(&mut to_add);
         let (to_add, mut to_remove) = session.applicable_delta(&to_add, &to_remove);
         let to_add: Vec<ScannedExtension> = to_add.into_iter().cloned().collect();
@@ -623,6 +621,68 @@ impl WindowExtensions {
             session.notify("ExtHostFileSystemEventService", "$onFileEvent", vec![event]);
         }
         Ok(self.running.clone())
+    }
+}
+
+type DiskResult = anyhow::Result<(Vec<ScannedExtension>, Vec<String>)>;
+
+/// Serialize read-modify-write of `extensions.json` across windows and installers finishing after a restart.
+fn run_on_disk(user: &UserExtensions, builtins: &[ScannedExtension], job: Job) -> DiskResult {
+    static DISK: Mutex<()> = Mutex::new(());
+    // Enablement keeps its place in this session's queue without waiting for another window to unpack a VSIX.
+    let _disk = (!matches!(job, Job::Delta(..))).then(|| DISK.lock().unwrap_or_else(PoisonError::into_inner));
+    Ok(match job {
+        Job::InstallVsix(vsix) => {
+            let installed = user.install_vsix(&vsix)?;
+            let id = installed.id.clone();
+            (vec![installed], vec![id])
+        }
+        Job::InstallGallery(vsix, gallery) => {
+            let installed = user.install_gallery(&vsix, &gallery)?;
+            let id = installed.id.clone();
+            (vec![installed], vec![id])
+        }
+        Job::InstallFolder(folder) => {
+            let installed = user.install_folder(&folder)?;
+            let id = installed.id.clone();
+            (vec![installed], vec![id])
+        }
+        Job::Uninstall(id) => {
+            user.uninstall(&id)?;
+            let builtin = builtins.iter().find(|builtin| builtin.id.eq_ignore_ascii_case(&id)).cloned();
+            (builtin.into_iter().collect(), vec![id])
+        }
+        Job::Delta(to_add, to_remove) => (to_add, to_remove),
+    })
+}
+
+/// Upstream's sharedProcessMain.ts runs ExtensionManagementService outside the workbench. One worker per session
+/// runs the jobs in order while the session serves the host. `R` travels with the job to answer it after the delta.
+pub struct Installer<R> {
+    jobs: Sender<(Job, R)>,
+    done: Receiver<(DiskResult, R)>,
+}
+
+impl<R: Send + 'static> Installer<R> {
+    pub fn new(user: UserExtensions, builtins: Vec<ScannedExtension>, waker: Waker) -> Installer<R> {
+        let (jobs, queue) = channel::<(Job, R)>();
+        let (finished, done) = channel();
+        let finished = WakingSender::new(finished, waker);
+        std::thread::spawn(move || {
+            for (job, reply) in queue {
+                // Finish queued installs even if the session has gone away and no longer takes the results.
+                let _ = finished.send((run_on_disk(&user, &builtins, job), reply));
+            }
+        });
+        Installer { jobs, done }
+    }
+
+    pub fn queue(&self, job: Job, reply: R) {
+        let _ = self.jobs.send((job, reply));
+    }
+
+    pub fn finished(&self) -> impl Iterator<Item = (DiskResult, R)> + '_ {
+        self.done.try_iter()
     }
 }
 
@@ -712,34 +772,33 @@ fn delete_folder(location: &Path) -> anyhow::Result<()> {
     Ok(std::fs::remove_dir_all(renamed)?)
 }
 
-/// Preserve links where possible. If Windows cannot create one, only materialize
-/// a target inside the extension. Never follow a second link in that subtree.
-fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
-    copy_folder_entries(Some(from), from, to)
-}
+/// Copy the link at the source path, keeping its target and type.
+type CreateLink = fn(&Path, &Path, std::fs::FileType) -> std::io::Result<()>;
 
-fn copy_folder_entries(root: Option<&Path>, from: &Path, to: &Path) -> anyhow::Result<()> {
+/// A dereferenced subtree has no link copier. A nested link must fail the entire import.
+fn copy_folder_entries(links: Option<(&Path, CreateLink)>, from: &Path, to: &Path) -> anyhow::Result<()> {
     for child in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
         let child = child?;
         let child_path = child.path();
         let target = to.join(child.file_name());
         let kind = child.file_type()?;
         if kind.is_symlink() {
-            let origin = root.context("cannot follow a nested link in a copied extension folder")?;
-            copy_symlink(origin, &child_path, &target)?;
+            let (root, create_link) = links.context("cannot follow a nested link in a copied extension folder")?;
+            let link = std::fs::read_link(&child_path)?;
+            copy_symlink(root, &child_path, &target, || create_link(&link, &target, kind))?;
         } else {
             // Directory junctions and other reparse points can lead out of a
             // materialized subtree without being reported as symbolic links.
             #[cfg(windows)]
-            if kind.is_dir() || root.is_none() {
+            if kind.is_dir() || links.is_none() {
                 use std::os::windows::fs::MetadataExt;
                 if child.metadata()?.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     bail!("cannot follow a reparse point in a copied extension folder");
                 }
             }
             if kind.is_dir() {
-                std::fs::create_dir_all(&target)?;
-                copy_folder_entries(root, &child_path, &target)?;
+                std::fs::create_dir(&target)?;
+                copy_folder_entries(links, &child_path, &target)?;
             } else {
                 std::fs::copy(&child_path, &target)?;
             }
@@ -749,34 +808,31 @@ fn copy_folder_entries(root: Option<&Path>, from: &Path, to: &Path) -> anyhow::R
 }
 
 #[cfg(unix)]
-fn copy_symlink(_root: &Path, source: &Path, target: &Path) -> anyhow::Result<()> {
-    Ok(std::os::unix::fs::symlink(std::fs::read_link(source)?, target)?)
+fn create_symlink(link: &Path, target: &Path, _kind: std::fs::FileType) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(link, target)
 }
 
 #[cfg(windows)]
-fn copy_symlink(root: &Path, source: &Path, target: &Path) -> anyhow::Result<()> {
+fn create_symlink(link: &Path, target: &Path, kind: std::fs::FileType) -> std::io::Result<()> {
     use std::os::windows::fs::FileTypeExt;
-    let link = std::fs::read_link(source)?;
-    let result = if std::fs::symlink_metadata(source)?.file_type().is_symlink_dir() {
-        std::os::windows::fs::symlink_dir(&link, target)
+    if kind.is_symlink_dir() {
+        std::os::windows::fs::symlink_dir(link, target)
     } else {
-        std::os::windows::fs::symlink_file(&link, target)
-    };
-    finish_symlink(root, source, target, result)
+        std::os::windows::fs::symlink_file(link, target)
+    }
 }
 
-/// Only ERROR_PRIVILEGE_NOT_HELD permits the fallback. Resolve the real link
-/// before copying anything and use that resolved path throughout the copy.
-#[cfg(any(windows, test))]
-fn finish_symlink(root: &Path, source: &Path, target: &Path, result: std::io::Result<()>) -> anyhow::Result<()> {
-    let Err(error) = result else { return Ok(()) };
-    if error.raw_os_error() != Some(1314) {
+/// pfs.ts doCopy, restricted to ERROR_PRIVILEGE_NOT_HELD on Windows. The tests can inject the
+/// Windows creation error on systems where creating the source links needs no special privileges.
+fn copy_symlink(root: &Path, source: &Path, target: &Path, create_link: impl FnOnce() -> std::io::Result<()>) -> anyhow::Result<()> {
+    let Err(error) = create_link() else { return Ok(()) };
+    if !cfg!(any(windows, test)) || error.raw_os_error() != Some(1314) {
         return Err(error.into());
     }
     let resolved = source.canonicalize()?;
     let parent = source.parent().context("extension link without a parent")?.canonicalize()?;
     let destination = target.parent().context("extension copy without a parent")?.canonicalize()?;
-    if !resolved.starts_with(root.canonicalize()?) || parent.starts_with(&resolved) || destination.starts_with(&resolved) {
+    if !resolved.starts_with(root) || parent.starts_with(&resolved) || destination.starts_with(&resolved) {
         bail!("extension link points outside the extension or back to an ancestor");
     }
     if resolved.is_dir() {
@@ -813,57 +869,3 @@ fn unique_suffix() -> String {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod unit_tests {
-    use super::*;
-
-    #[test]
-    fn symlink_privilege_fallback_stays_in_the_extension_and_rejects_cycles() {
-        #[cfg(unix)]
-        use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
-        #[cfg(windows)]
-        use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
-        let root = std::env::temp_dir().join(format!("rscode-ext-links-{}", unique_suffix()));
-        let source = root.join("extension");
-        let target = root.join("destination");
-        std::fs::create_dir_all(source.join("lib")).unwrap();
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(source.join("lib/file"), "ok").unwrap();
-        std::fs::write(root.join("outside"), "outside").unwrap();
-        // Exercise the fallback on a resolved path even if this account cannot
-        // create the real links used in the traversal cases below.
-        let injected = |result| finish_symlink(&source, &source.join("lib/file"), &target.join("plain"), result);
-        assert!(injected(Err(std::io::Error::from_raw_os_error(5))).is_err());
-        assert!(!target.join("plain").exists());
-        injected(Err(std::io::Error::from_raw_os_error(1314))).unwrap();
-        assert_eq!(std::fs::read(target.join("plain")).unwrap(), b"ok");
-        let link = link_file(Path::new("lib").join("file"), source.join("file-link"));
-        #[cfg(windows)]
-        if link.as_ref().is_err_and(|error| error.raw_os_error() == Some(1314)) {
-            std::fs::remove_dir_all(root).unwrap();
-            return;
-        }
-        link.unwrap();
-        link_dir("lib", source.join("dir-link")).unwrap();
-        link_file(Path::new("..").join("outside"), source.join("external")).unwrap();
-        link_dir(".", source.join("ancestor")).unwrap();
-        link_file("missing", source.join("broken")).unwrap();
-        let copy = |name: &str, code| finish_symlink(&source, &source.join(name), &target.join(name), Err(std::io::Error::from_raw_os_error(code)));
-        assert!(copy("file-link", 5).is_err(), "access denied does not allow fallback");
-        assert!(!target.join("file-link").exists());
-        copy("file-link", 1314).unwrap();
-        copy("dir-link", 1314).unwrap();
-        assert_eq!(std::fs::read(target.join("file-link")).unwrap(), b"ok");
-        assert_eq!(std::fs::read(target.join("dir-link/file")).unwrap(), b"ok");
-        for name in ["external", "ancestor", "broken"] {
-            assert!(copy(name, 1314).is_err(), "{name}");
-            assert!(!target.join(name).exists());
-        }
-        link_dir("..", source.join("lib/back")).unwrap();
-        link_dir("lib", source.join("cycle")).unwrap();
-        assert!(copy("cycle", 1314).is_err());
-        assert!(!target.join("cycle/back").exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}

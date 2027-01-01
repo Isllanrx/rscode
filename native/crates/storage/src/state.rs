@@ -3,6 +3,7 @@
 //! Saves are written at once, as `SaveStrategy.IMMEDIATE`; upstream's delayed strategy only batches them.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -93,37 +94,39 @@ impl FileStorage {
         if serialized == self.last_saved_contents {
             return;
         }
-        // `writeFile` with `atomic: { postfix: '.vsctmp' }`: a temporary file renamed over the target.
-        let temporary = PathBuf::from(format!("{}.vsctmp", self.path.display()));
-        let written = fs::write(&temporary, &serialized).and_then(|()| rename_with_retry(&temporary, &self.path));
-        if written.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        match written {
+        match save_atomic(&self.path, serialized.as_bytes()) {
             Ok(()) => self.last_saved_contents = serialized,
             Err(error) => eprintln!("[state] writing {}: {error}", self.path.display()),
         }
     }
 }
 
-/// Retries an atomic rename briefly on Windows when another process (antivirus, indexer, another window)
-/// momentarily holds the target open (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`).
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut attempt = 0u32;
+/// `writeFile` with `atomic: { postfix: '.vsctmp' }`. Each save owns its staging file, so retry
+/// and cleanup cannot publish or remove another window's pending write.
+fn save_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::Builder::new().suffix(".vsctmp").tempfile_in(parent)?;
+    file.write_all(contents)?;
+    let mut temporary = file.into_temp_path();
+    let mut retries = 0;
     loop {
-        match fs::rename(from, to) {
+        match temporary.persist(path) {
             Ok(()) => return Ok(()),
-            Err(error) if cfg!(windows) && attempt < 5 && is_transient_windows_lock(&error) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+            Err(error) if retry_rename(&error.error, retries, cfg!(windows)) => {
+                temporary = error.path;
+                retries += 1;
+                // IMMEDIATE saves can run on the UI thread. Give a competing writer a turn without
+                // introducing timed sleeps or queueing an older state behind a newer save.
+                std::thread::yield_now();
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.error),
         }
     }
 }
 
-fn is_transient_windows_lock(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(32 | 33))
+/// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+fn retry_rename(error: &io::Error, retries: u8, windows: bool) -> bool {
+    windows && retries < 5 && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// `JSON.stringify(value, null, 4)`.
@@ -144,22 +147,25 @@ mod save_tests {
 
     #[test]
     fn failed_save_cleans_up_temporary_file() {
-        let dir = std::env::temp_dir().join(format!("vsctests-state-cleanup-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let target = dir.join("storage.json");
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("storage.json");
         fs::create_dir_all(&target).unwrap();
         let mut storage = FileStorage::open(&target);
         storage.set_item("k", Some(serde_json::json!("v")));
-        let leftover: Vec<_> = fs::read_dir(&dir).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().ends_with(".vsctmp")).collect();
-        assert!(leftover.is_empty());
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        fs::remove_dir(&target).unwrap();
+        storage.close();
+        assert_eq!(FileStorage::open(&target).get_item("k"), Some(&serde_json::json!("v")));
     }
 
     #[test]
-    fn transient_windows_lock_detects_sharing_and_permission_errors() {
-        assert!(is_transient_windows_lock(&std::io::Error::from_raw_os_error(32)));
-        assert!(is_transient_windows_lock(&std::io::Error::from_raw_os_error(33)));
-        assert!(is_transient_windows_lock(&std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")));
-        assert!(!is_transient_windows_lock(&std::io::Error::new(std::io::ErrorKind::NotFound, "missing")));
+    fn only_transient_windows_locks_retry_with_a_bound() {
+        for code in [5, 32, 33] {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(retry_rename(&error, 4, true));
+            assert!(!retry_rename(&error, 5, true));
+            assert!(!retry_rename(&error, 0, false));
+        }
+        assert!(!retry_rename(&io::Error::from_raw_os_error(2), 0, true));
     }
 }

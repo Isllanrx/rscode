@@ -10,6 +10,7 @@ pub mod renderers;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -35,6 +36,8 @@ pub struct Notebooks {
     pub sent_editors: Vec<String>,
     pub sent_active: Option<String>,
     pub sent_visible: Vec<String>,
+    /// mainThreadNotebookEditors.ts `_currentViewColumnInfo`: the view column of each shown editor the host has.
+    pub sent_view_columns: serde_json::Map<String, Value>,
     /// The interactive windows (InteractiveEditorInput) and REPL editors (ReplEditorInput): notebook URI string,
     /// input URI and history.
     pub interactives: Vec<Interactive>,
@@ -146,6 +149,8 @@ pub struct NotebookEditor {
     pub input_focused: bool,
     /// The visible cell ranges the host last heard of, None before the first frame.
     pub visible_ranges: Option<Vec<(usize, usize)>>,
+    /// The selections the host last heard of, in `addedEditors` or since.
+    pub sent_selections: Vec<(usize, usize)>,
     pub cell_list: CellList,
 }
 
@@ -325,6 +330,8 @@ pub struct Applied {
 }
 
 pub struct NotebookModel {
+    /// A reopened notebook starts at version zero again, even at the same URI.
+    pub(crate) instance_id: u64,
     pub uri: Value,
     pub view_type: String,
     pub metadata: Value,
@@ -346,7 +353,9 @@ pub struct NotebookModel {
 impl NotebookModel {
     /// `NotebookTextModel` from `NotebookData` (a `NotebookDataDto`); the new cells' texts are returned with it.
     pub fn new(uri: Value, view_type: &str, data: &Value, transient: Value) -> (Self, Vec<NewCellText>) {
-        let mut model = NotebookModel { uri, view_type: view_type.to_owned(), metadata: object_or_empty(&data["metadata"]), cells: Vec::new(), version_id: 0, next_handle: 0, dirty: false, scratchpad: false, repl_working_copy: false, modified: false, transient };
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let mut model = NotebookModel { instance_id, uri, view_type: view_type.to_owned(), metadata: object_or_empty(&data["metadata"]), cells: Vec::new(), version_id: 0, next_handle: 0, dirty: false, scratchpad: false, repl_working_copy: false, modified: false, transient };
         let cells = data["cells"].as_array().cloned().unwrap_or_default();
         let (cells, texts) = model.create_cells(&cells);
         model.cells = cells;
@@ -355,6 +364,11 @@ impl NotebookModel {
 
     pub fn uri_string(&self) -> String {
         uri_string(&self.uri)
+    }
+
+    /// workingCopyBackupTracker.ts also backs up modified scratchpads, which never become dirty.
+    pub(crate) fn needs_backup(&self) -> bool {
+        self.dirty || (self.scratchpad && self.modified)
     }
 
     pub fn index_of_cell(&self, cell_uri: &Value) -> Option<usize> {

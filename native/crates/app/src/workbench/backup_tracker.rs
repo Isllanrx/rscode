@@ -23,13 +23,23 @@ use super::lifecycle::ShutdownReason;
 use super::notebooks::NotebookInput;
 use crate::backups;
 use crate::editor::{OpenEditor, TextDocument, TextModel};
+use crate::notebook::NotebookModel;
 use crate::uri::Uri;
 
 /// `BACKUP_SCHEDULE_DELAYS[AutoSaveMode.OFF]`.
 const BACKUP_DELAY: Duration = Duration::from_millis(1000);
 
 type TextKey = (String, PathBuf);
+type DocumentKey = (String, String);
 type BackupOperation = Shared<oneshot::Receiver<()>>;
+
+pub(super) struct CustomBackups(HashMap<DocumentKey, DocumentVersion>);
+
+pub(super) struct NotebookWrite {
+    pub cancelled: Arc<Mutex<bool>>,
+    pub stop_serializer: oneshot::Receiver<()>,
+    pub done: oneshot::Sender<()>,
+}
 
 #[derive(Default)]
 pub struct BackupTracker {
@@ -39,12 +49,12 @@ pub struct BackupTracker {
     backed_up: HashMap<TextKey, u32>,
     /// The pending backup of each model and the version it is for.
     pending: HashMap<TextKey, (u32, Task<()>)>,
-    writing: HashMap<TextKey, TextBackupWrite>,
+    writing: HashMap<TextKey, BackupWrite<Weak<RefCell<TextModel>>>>,
     /// `suspendBackupOperations` while the shutdown handles modified working copies.
     suspensions: usize,
     custom: DocumentBackups,
     notebooks: DocumentBackups,
-    /// `pendingOperations` of the backup service: each backup being written holds its sender until it is done.
+    /// Custom editor backups hold their sender until the host's backup is written.
     operations: Vec<oneshot::Receiver<()>>,
 }
 
@@ -58,16 +68,20 @@ struct TextBackup {
     resolved_stat: Option<(SystemTime, u64)>,
 }
 
-struct TextBackupWrite {
-    model: Weak<RefCell<TextModel>>,
+struct BackupWrite<T> {
+    snapshot: T,
     cancellation: Option<Arc<Mutex<bool>>>,
+    stop_serializer: Option<oneshot::Sender<()>>,
     operation: BackupOperation,
 }
 
-impl TextBackupWrite {
+impl<T> BackupWrite<T> {
     fn cancel(&mut self) {
         if let Some(cancelled) = self.cancellation.take() {
             *cancelled.lock().unwrap() = true;
+        }
+        if let Some(stop) = self.stop_serializer.take() {
+            let _ = stop.send(());
         }
     }
 }
@@ -89,8 +103,20 @@ impl TextBackup {
 #[derive(Default)]
 struct DocumentBackups {
     /// The version each backed up document had.
-    backed_up: HashMap<(String, String), u64>,
-    pending: HashMap<(String, String), (u64, Task<()>)>,
+    backed_up: HashMap<DocumentKey, DocumentVersion>,
+    pending: HashMap<DocumentKey, (DocumentVersion, Task<()>)>,
+    /// A notebook remains in flight from its snapshot until publication and version bookkeeping.
+    writing: HashMap<DocumentKey, BackupWrite<DocumentVersion>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DocumentVersion {
+    Custom(u64),
+    Notebook { instance: u64, version: u64 },
+}
+
+fn notebook_version(model: &NotebookModel) -> DocumentVersion {
+    DocumentVersion::Notebook { instance: model.instance_id, version: model.version_id }
 }
 
 #[derive(Clone, Copy)]
@@ -115,13 +141,45 @@ impl BackupTracker {
         done
     }
 
-    /// `joinBackups`: the custom document and notebook backups being written now.
+    /// `joinBackups`: the custom document backups being written now.
     pub(super) fn take_operations(&mut self) -> Vec<oneshot::Receiver<()>> {
         std::mem::take(&mut self.operations)
     }
 
+    /// Shutdown and moving the backup folder both join the file writes, including notebooks that
+    /// may still be waiting for a serializer or retrying their final rename.
     pub(super) fn text_operations(&self) -> Vec<BackupOperation> {
-        self.writing.values().map(|write| write.operation.clone()).collect()
+        let text = self.writing.values().map(|write| write.operation.clone());
+        text.chain(self.notebooks.writing.values().map(|write| write.operation.clone())).collect()
+    }
+
+    pub(super) fn start_notebook_write(&mut self, model: &NotebookModel) -> Option<NotebookWrite> {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.notebooks.writing.entry(document_key(&model.uri, &model.view_type)) else { return None };
+        let cancellation = Arc::new(Mutex::new(false));
+        let (stop, stopped) = oneshot::channel();
+        let (done, operation) = oneshot::channel();
+        entry.insert(BackupWrite { snapshot: notebook_version(model), cancellation: Some(cancellation.clone()), stop_serializer: Some(stop), operation: operation.shared() });
+        Some(NotebookWrite { cancelled: cancellation, stop_serializer: stopped, done })
+    }
+
+    /// Save, revert and release can be followed by another edit before the next frame.
+    /// Keep a cancelled write registered until its disk work has finished.
+    pub(super) fn cancel_notebook_write(&mut self, uri: &Value, view_type: &str) -> bool {
+        let key = document_key(uri, view_type);
+        let pending = self.notebooks.pending.remove(&key).is_some();
+        let previous = self.notebooks.backed_up.remove(&key).is_some();
+        if let Some(write) = self.notebooks.writing.get_mut(&key).filter(|write| write.cancellation.is_some()) {
+            write.cancel();
+            return true;
+        }
+        pending || previous
+    }
+
+    /// An edit can also land before the save completes. Only cancel a write covered by that save.
+    pub(super) fn save_covers_notebook_write(&self, model: &NotebookModel, saved_version: u64) -> bool {
+        self.notebooks.writing.get(&document_key(&model.uri, &model.view_type)).is_some_and(|write| {
+            write.cancellation.is_some() && matches!(write.snapshot, DocumentVersion::Notebook { instance, version } if instance == model.instance_id && version <= saved_version)
+        })
     }
 }
 
@@ -315,21 +373,23 @@ impl Workbench {
     fn backup_documents_changed(&mut self, kind: DocumentKind, cx: &mut Context<Self>) {
         let dirty = self.dirty_documents(kind);
         let documents = self.lifecycle.backups.documents(kind);
-        let gone: Vec<(String, String)> = documents.backed_up.keys().chain(documents.pending.keys()).filter(|key| !dirty.iter().any(|(dirty, _)| dirty == *key)).cloned().collect();
+        let writing = documents.writing.iter().filter_map(|(key, write)| (write.cancellation.is_some() && !documents.backed_up.contains_key(key)).then_some(key));
+        let gone: Vec<_> = documents.backed_up.keys().chain(documents.pending.keys()).chain(writing).filter(|key| !dirty.iter().any(|(dirty, _)| dirty == *key)).cloned().collect();
         for key in gone {
-            let documents = self.lifecycle.backups.documents(kind);
-            documents.pending.remove(&key);
-            documents.backed_up.remove(&key);
             if let Ok(resource) = serde_json::from_str::<Value>(&key.0) {
                 match kind {
-                    DocumentKind::Custom => self.discard_custom_document_backup(&resource, &key.1),
+                    DocumentKind::Custom => {
+                        self.lifecycle.backups.custom.pending.remove(&key);
+                        self.lifecycle.backups.custom.backed_up.remove(&key);
+                        self.discard_custom_document_backup(&resource, &key.1);
+                    }
                     DocumentKind::Notebook => self.discard_notebook_backup(&resource, &key.1),
                 }
             }
         }
         for (key, version) in dirty {
             let documents = self.lifecycle.backups.documents(kind);
-            if documents.backed_up.get(&key) == Some(&version) || documents.pending.get(&key).is_some_and(|(pending, _)| *pending == version) {
+            if documents.backed_up.get(&key) == Some(&version) || documents.writing.contains_key(&key) || documents.pending.get(&key).is_some_and(|(pending, _)| *pending == version) {
                 continue;
             }
             let scheduled = key.clone();
@@ -344,25 +404,54 @@ impl Workbench {
                 }) else {
                     return;
                 };
-                if let Ok(Some(version)) = backup.await {
-                    let _ = workbench.update(cx, |workbench, _| workbench.lifecycle.backups.documents(kind).backed_up.insert(scheduled, version));
+                // Notebook completion records its version before releasing the operation joined by shutdown.
+                if matches!(kind, DocumentKind::Custom) && let Ok(Some(version)) = backup.await {
+                    let _ = workbench.update(cx, |workbench, _| workbench.lifecycle.backups.custom.backed_up.insert(scheduled, DocumentVersion::Custom(version)));
                 }
             });
             self.lifecycle.backups.documents(kind).pending.insert(key, (version, task));
         }
     }
 
+    pub(super) fn finish_notebook_write(&mut self, uri: &Value, view_type: &str, written: bool, cx: &mut Context<Self>) -> bool {
+        let key = document_key(uri, view_type);
+        let current = self.host.notebooks.model(&crate::notebook::uri_string(uri))
+            .filter(|model| model.view_type == view_type && model.needs_backup())
+            .map(notebook_version);
+        let notebooks = &mut self.lifecycle.backups.notebooks;
+        let write = notebooks.writing.remove(&key).expect("a notebook backup was started");
+        let version = write.snapshot;
+        let cancelled = write.cancellation.is_none();
+        if current.is_none() {
+            let previous = notebooks.backed_up.remove(&key).is_some();
+            if !cancelled && (written || previous) {
+                self.discard_notebook_backup(uri, view_type);
+            }
+            return false;
+        }
+        let current_write = !cancelled && current == Some(version);
+        if written && current_write {
+            notebooks.backed_up.insert(key, version);
+        } else if written {
+            // An older version on disk must not satisfy a later hot exit.
+            notebooks.backed_up.remove(&key);
+        }
+        if !current_write {
+            cx.notify();
+        }
+        written && current_write
+    }
+
     /// The dirty documents of `kind`, by key, with their versions.
-    fn dirty_documents(&self, kind: DocumentKind) -> Vec<((String, String), u64)> {
+    fn dirty_documents(&self, kind: DocumentKind) -> Vec<(DocumentKey, DocumentVersion)> {
         match kind {
-            DocumentKind::Custom => self.webview_panels.custom_editors.documents.iter().filter(|document| document.is_dirty()).map(|document| (document_key(&document.resource, &document.view_type), document.version)).collect(),
-            // workingCopyBackupTracker.ts backs up dirty working copies and modified scratchpads.
-            DocumentKind::Notebook => self.host.notebooks.models.iter().filter(|model| model.dirty || (model.scratchpad && model.modified)).map(|model| (document_key(&model.uri, &model.view_type), model.version_id)).collect(),
+            DocumentKind::Custom => self.webview_panels.custom_editors.documents.iter().filter(|document| document.is_dirty()).map(|document| (document_key(&document.resource, &document.view_type), DocumentVersion::Custom(document.version))).collect(),
+            DocumentKind::Notebook => self.host.notebooks.models.iter().filter(|model| model.needs_backup()).map(|model| (document_key(&model.uri, &model.view_type), notebook_version(model))).collect(),
         }
     }
 
     /// The backup of the document at `key`: answers the version it is for, None when it failed or is gone.
-    fn backup_document(&mut self, kind: DocumentKind, key: &(String, String), cx: &mut Context<Self>) -> oneshot::Receiver<Option<u64>> {
+    fn backup_document(&mut self, kind: DocumentKind, key: &DocumentKey, cx: &mut Context<Self>) -> oneshot::Receiver<Option<u64>> {
         let found = match kind {
             DocumentKind::Custom => self.webview_panels.custom_editors.documents.iter().position(|document| document_key(&document.resource, &document.view_type) == *key).map(|index| self.backup_custom_document(index, cx)),
             DocumentKind::Notebook => serde_json::from_str::<Value>(&key.0).ok().map(|uri| self.backup_notebook(&crate::notebook::uri_string(&uri), cx)),
@@ -374,22 +463,39 @@ impl Workbench {
         })
     }
 
-    /// `backupBeforeShutdown` of the custom documents and notebooks not backed up at their version: answers whether
-    /// each worked.
-    pub(super) fn backup_documents_before_shutdown(&mut self, cx: &mut Context<Self>) -> Vec<oneshot::Receiver<Option<u64>>> {
-        let mut backups = Vec::new();
-        for kind in [DocumentKind::Custom, DocumentKind::Notebook] {
+    /// Record the versions covered by custom editors. Notebook writes update their own
+    /// version records before waking the shutdown participant.
+    pub(super) fn backup_documents_before_shutdown(&mut self, cx: &mut Context<Self>) -> impl Future<Output = Option<CustomBackups>> + use<> {
+        let mut covered = HashMap::new();
+        let mut custom = Vec::new();
+        let mut notebooks = Vec::new();
+        for (kind, backups) in [(DocumentKind::Custom, &mut custom), (DocumentKind::Notebook, &mut notebooks)] {
             self.lifecycle.backups.documents(kind).pending.clear();
             if self.lifecycle.backups.home.is_none() {
                 continue;
             }
             for (key, version) in self.dirty_documents(kind) {
+                if matches!(kind, DocumentKind::Custom) {
+                    covered.insert(key.clone(), version);
+                }
                 if self.lifecycle.backups.documents(kind).backed_up.get(&key) != Some(&version) {
                     backups.push(self.backup_document(kind, &key, cx));
                 }
             }
         }
-        backups
+        async move {
+            let (custom, _) = futures::future::join(futures::future::join_all(custom), futures::future::join_all(notebooks)).await;
+            custom.iter().all(|backup| matches!(backup, Ok(Some(_)))).then_some(CustomBackups(covered))
+        }
+    }
+
+    /// A new edit, including one in a different document, can land while scheduling is suspended.
+    pub(super) fn document_backups_current(&self, custom: &CustomBackups) -> bool {
+        let backups = &self.lifecycle.backups;
+        backups.home.is_none() || (
+            self.dirty_documents(DocumentKind::Notebook).iter().all(|(key, version)| backups.notebooks.backed_up.get(key) == Some(version))
+            && self.dirty_documents(DocumentKind::Custom).iter().all(|(key, version)| custom.0.get(key) == Some(version))
+        )
     }
 
     fn text_backup_snapshot(&self, key: &TextKey, model: &OpenEditor, home: &Path) -> TextBackup {
@@ -413,7 +519,7 @@ impl Workbench {
         let mut snapshot = self.text_backup_snapshot(key, model, home);
         snapshot.cancelled = Some(Arc::default());
         let (done, operation) = oneshot::channel();
-        let write = TextBackupWrite { model: Rc::downgrade(&model.model), cancellation: snapshot.cancelled.clone(), operation: operation.shared() };
+        let write = BackupWrite { snapshot: Rc::downgrade(&model.model), cancellation: snapshot.cancelled.clone(), stop_serializer: None, operation: operation.shared() };
         running.detach();
         let tracker = &mut self.lifecycle.backups;
         tracker.writing.insert(key.clone(), write);
@@ -423,7 +529,7 @@ impl Workbench {
     fn finish_text_backup(&mut self, key: TextKey, version: u32, written: bool, cx: &mut Context<Self>) {
         let write = self.lifecycle.backups.writing.remove(&key).expect("a text backup was started");
         let current = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty()).map(|model| {
-            let same_model = write.model.upgrade().is_some_and(|snapshot| Rc::ptr_eq(&snapshot, &model.model));
+            let same_model = write.snapshot.upgrade().is_some_and(|snapshot| Rc::ptr_eq(&snapshot, &model.model));
             (same_model, model.alternative_version_id())
         });
         let cancelled = write.cancellation.is_none();
@@ -533,7 +639,11 @@ impl Workbench {
             write.cancel();
         }
         tracker.custom = DocumentBackups::default();
-        tracker.notebooks = DocumentBackups::default();
+        tracker.notebooks.pending.clear();
+        tracker.notebooks.backed_up.clear();
+        for write in tracker.notebooks.writing.values_mut() {
+            write.cancel();
+        }
         if let Some(home) = &tracker.home {
             for backup in backups::list(home) {
                 let _ = std::fs::remove_file(backup);
@@ -557,7 +667,7 @@ impl Workbench {
     }
 }
 
-fn document_key(resource: &Value, view_type: &str) -> (String, String) {
+fn document_key(resource: &Value, view_type: &str) -> DocumentKey {
     (resource.to_string(), view_type.to_owned())
 }
 

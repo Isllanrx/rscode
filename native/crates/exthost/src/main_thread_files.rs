@@ -364,6 +364,15 @@ impl Providers<'_> {
 
     fn setting(&mut self, key: &str, resource: Option<&Path>) -> Value {
         let settings = files(self.session).settings.lock().unwrap();
+        // Configuration uses the folder path as opened, while a Windows file URI can differ in case.
+        let resource = if cfg!(windows) {
+            resource.and_then(|path| {
+                let folders = &settings.workspace.as_ref()?.folders;
+                crate::main_thread_workspace::folders_containing(folders, path).max_by_key(|folder| folder.components().count())
+            })
+        } else {
+            resource
+        };
         settings.get_value(Some(key), &Overrides { resource, ..Overrides::default() }).unwrap_or(Value::Null)
     }
 
@@ -1001,16 +1010,26 @@ mod tests {
     fn empty_file_reads_folder_encoding_for_file_uri() {
         let dir = std::env::temp_dir().join(format!("mtf-empty-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let folder = dir.join("repo");
-        std::fs::create_dir_all(folder.join(".vscode")).unwrap();
-        std::fs::write(folder.join(".vscode/settings.json"), r#"{ "files.encoding": "utf8bom" }"#).unwrap();
-        let workspace = config::workspace::Workspace::folder(folder.clone());
+        let workspace = dir.join("test.code-workspace");
+        std::fs::create_dir_all(dir.join("repo/.vscode")).unwrap();
+        std::fs::create_dir_all(dir.join("other/.vscode")).unwrap();
+        std::fs::write(&workspace, r#"{ "folders": [{ "path": "repo" }, { "path": "other" }], "settings": { "files.encoding": "utf8" } }"#).unwrap();
+        std::fs::write(dir.join("repo/.vscode/settings.json"), r#"{ "files.encoding": "utf8bom" }"#).unwrap();
+        std::fs::write(dir.join("other/.vscode/settings.json"), r#"{ "files.encoding": "utf16le" }"#).unwrap();
+        let workspace = config::workspace::Workspace::from_file(workspace);
         let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace))));
         let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
         let mut session = Session::new(host);
         session.files = Some(MainThreadFiles::new(&FileChanges::default(), &[], settings, crate::Inbox::default().waker(), Arc::new(|_: &_| {})));
-        let resource = Resource::from_fs_path(&folder.join("new.txt"));
-        assert_eq!(Providers { session: &mut session }.empty_file(&resource), vec![0xEF, 0xBB, 0xBF]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut providers = Providers { session: &mut session };
+        let file = |path: &str| Resource::from_fs_path(&dir.join(path));
+        assert_eq!(providers.empty_file(&file("repo/new.txt")), [0xEF, 0xBB, 0xBF]);
+        assert_eq!(providers.empty_file(&file("other/new.txt")), [0xFF, 0xFE]);
+        assert!(providers.empty_file(&file("new.txt")).is_empty());
+        let mixed = providers.empty_file(&file("Repo/new.txt"));
+        assert_eq!(mixed, if cfg!(windows) { vec![0xEF, 0xBB, 0xBF] } else { vec![] });
+        let virtual_file = Resource { scheme: "memfs".into(), ..file("repo/new.txt") };
+        assert!(providers.empty_file(&virtual_file).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

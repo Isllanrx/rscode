@@ -1,6 +1,10 @@
 //! Parent side of the extension host connection: starts the host process on Bun or Node,
 //! speaks `PersistentProtocol` over a Unix socket (a named pipe on Windows), and runs the Ready / init data / Initialized handshake.
 
+#[cfg(not(test))]
+#[macro_use(eprintln)]
+extern crate stdio;
+
 pub mod activation_events;
 pub mod console;
 pub mod extension_development;
@@ -740,6 +744,10 @@ impl ExtensionHost {
             Ok(path) => command.env("VSCODE_EXEC_PATH", path),
             Err(_) => command.env_remove("VSCODE_EXEC_PATH"),
         };
+        // The app supplies its own configuration including the platform locale.
+        if !options.extra_env.iter().any(|(key, _)| key == "VSCODE_NLS_CONFIG") {
+            command.env("VSCODE_NLS_CONFIG", language_packs::nls_config_json(language_packs::nls()));
+        }
         command
             .args(runtime.runtime_args())
             .args(options.extra_args)
@@ -748,7 +756,6 @@ impl ExtensionHost {
             .env("VSCODE_PID", std::process::id().to_string())
             .env("VSCODE_EXTHOST_IPC_HOOK", &socket_path)
             .env("VSCODE_HANDLES_UNCAUGHT_ERRORS", "true")
-            .env("VSCODE_NLS_CONFIG", crate::language_packs::nls_config_json(crate::language_packs::nls()))
             // Bun uploads crash reports to bun.report unless DO_NOT_TRACK is set; the port sends nothing.
             .env("DO_NOT_TRACK", "1")
             .envs(options.extra_env);

@@ -417,6 +417,292 @@ fn closing_the_notebooks_source_does_not_publish_it_or_detach_the_existing_view(
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn open_dirty_notebook(
+    workbench: &gpui::Entity<Workbench>,
+    receiver: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>,
+    uri: &Uri,
+    cx: &mut VisualTestContext,
+) {
+    workbench.update_in(cx, |w, window, cx| drop(w.open_notebook(uri.to_json(), NOTEBOOK.into(), json!({}), window, cx)));
+    cx.run_until_parked();
+    answer(next_message(receiver, "resolveTextContent"), json!("saved"), cx);
+    answer(next_message(receiver, "$dataToNotebook"), notebook_data("x"), cx);
+    workbench.update_in(cx, |w, window, cx| window.focus(&w.editor_focus, cx));
+    type_x(workbench, cx);
+}
+
+/// Stop the serializer at the first snapshot so another edit, revert or quit can race its reply.
+fn pending_notebook_backup(
+    workbench: &gpui::Entity<Workbench>,
+    receiver: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>,
+    uri: &Uri,
+    cx: &mut VisualTestContext,
+) -> crate::host_sync::HostMessage {
+    open_dirty_notebook(workbench, receiver, uri, cx);
+    cx.executor().advance_clock(BACKUP_DELAY);
+    cx.run_until_parked();
+    let first = next_message(receiver, "$notebookToData");
+    assert_eq!(first.args[1]["$withBuffers"]["cells"][0]["source"], "xx");
+    assert_eq!(workbench.read_with(cx, |w, _| w.lifecycle.backups.text_operations().len()), 1, "moving the backup folder must wait too");
+    first
+}
+
+fn request_quit(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> Rc<Cell<bool>> {
+    let shut_down = Rc::new(Cell::new(false));
+    let done = shut_down.clone();
+    workbench.update_in(cx, |w, window, cx| {
+        w.skip_dialogs = true;
+        w.shutdown(ShutdownReason::Quit, window, cx, move |_, _, _| done.set(true));
+    });
+    cx.run_until_parked();
+    shut_down
+}
+
+/// NativeWorkingCopyBackupTracker.onFinalBeforeShutdown includes modified scratchpads.
+/// Hold the only serializer reply while the previously clean text file gets its first edit.
+#[gpui::test(iterations = 3)]
+fn quit_backs_up_a_text_edit_made_during_the_only_scratchpad_backup(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let uri = Uri::new("untitled", "", "/Interactive-3.interactive", "", "").unwrap().to_json();
+    workbench.update(cx, |w, cx| {
+        w.host.notebooks.held.push(crate::notebook::uri_string(&uri));
+        w.add_notebook(uri, "interactive", &notebook_data("scratch"), true, cx);
+        assert!(w.host.notebooks.models.iter().all(|model| !model.dirty));
+    });
+    let quit = request_quit(&workbench, cx);
+    let snapshot = next_message(&receiver, "$notebookToData");
+    assert!(!quit.get());
+    type_x(&workbench, cx);
+    answer(snapshot, json!({ "$vsbuffer": "TkVX" }), cx);
+    assert!(quit.get());
+    let backups = backups_of(&workbench, cx);
+    assert_eq!(backups.len(), 2);
+    let contents: Vec<_> = backups.iter().map(|path| backups::resolve(path).unwrap().content).collect();
+    assert!(contents.iter().any(|bytes| bytes == b"NEW"));
+    assert!(contents.iter().any(|bytes| bytes == b"xa"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn quit_rechecks_custom_documents_after_a_notebook_serializer_replies(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let uri = Uri::file(&dir.join("folder/a.tnb").to_string_lossy()).to_json();
+    workbench.update(cx, |w, cx| w.add_notebook(uri, NOTEBOOK, &notebook_data("held"), true, cx));
+    let quit = request_quit(&workbench, cx);
+    let snapshot = next_message(&receiver, "$notebookToData");
+    workbench.update(cx, |w, cx| {
+        let custom = Uri::file(&dir.join("folder/b.custom").to_string_lossy()).to_json();
+        w.custom_document_created(custom, "test.custom".into(), true, true, cx);
+    });
+    answer(snapshot, json!({ "$vsbuffer": "TkVX" }), cx);
+    assert!(!quit.get(), "the custom document now needs its own backup");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test(iterations = 3)]
+fn quit_vetoes_a_notebook_edited_while_serializing_its_shutdown_backup(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let uri = Uri::file(&path.to_string_lossy());
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    open_dirty_notebook(&workbench, &receiver, &uri, cx);
+    // Quit before the debounce fires. This snapshot belongs to the final shutdown participant.
+    let quit = request_quit(&workbench, cx);
+    let first = next_message(&receiver, "$notebookToData");
+    assert_eq!(first.args[1]["$withBuffers"]["cells"][0]["source"], "xx");
+    type_x(&workbench, cx);
+    answer(first, json!({ "$vsbuffer": "T0xE" }), cx);
+    assert!(!quit.get());
+    workbench.read_with(cx, |w, _| {
+        assert_eq!(w.lifecycle.backups.suspensions, 0);
+        assert!(w.lifecycle.backups.notebooks.backed_up.is_empty());
+    });
+
+    let retry = request_quit(&workbench, cx);
+    let current = next_message(&receiver, "$notebookToData");
+    assert_eq!(current.args[1]["$withBuffers"]["cells"][0]["source"], "xxx");
+    answer(current, json!({ "$vsbuffer": "TkVX" }), cx);
+    assert!(retry.get());
+    assert_eq!(backups::resolve(&backups_of(&workbench, cx)[0]).unwrap().content, b"NEW");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test(iterations = 3)]
+fn quit_rechecks_notebooks_that_became_dirty_during_another_shutdown_backup(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let uri = Uri::file(&path.to_string_lossy());
+    let other = Uri::file(&dir.join("folder/b.tnb").to_string_lossy());
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    open_dirty_notebook(&workbench, &receiver, &uri, cx);
+    let quit = request_quit(&workbench, cx);
+    let first = next_message(&receiver, "$notebookToData");
+    workbench.update(cx, |w, cx| w.add_notebook(other.to_json(), NOTEBOOK, &notebook_data("second"), true, cx));
+    answer(first, json!({ "$vsbuffer": "T05F" }), cx);
+    assert!(!quit.get(), "the first snapshot is current but the new notebook has none");
+    let retry = request_quit(&workbench, cx);
+    let second = next_message(&receiver, "$notebookToData");
+    assert_eq!(second.args[1]["$withBuffers"]["cells"][0]["source"], "second");
+    answer(second, json!({ "$vsbuffer": "VFdP" }), cx);
+    assert!(retry.get());
+    assert_eq!(backups_of(&workbench, cx).len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test(iterations = 3)]
+fn quit_rechecks_a_reopened_notebook_but_does_not_wait_for_a_released_one(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let uri = Uri::new("untitled", "", "/Interactive-2.interactive", "", "").unwrap();
+    let key = crate::notebook::uri_string(&uri.to_json());
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    type_x(&workbench, cx); // A dirty text file triggers hot exit alongside the modified scratchpad.
+    workbench.update(cx, |w, cx| {
+        w.host.notebooks.held.push(key.clone());
+        w.add_notebook(uri.to_json(), "interactive", &notebook_data("old"), true, cx);
+    });
+    let quit = request_quit(&workbench, cx);
+    let old = next_message(&receiver, "$notebookToData");
+    workbench.update(cx, |w, cx| {
+        let version = notebook_version(w.host.notebooks.model(&key).unwrap());
+        w.host.notebooks.held.clear();
+        w.send_notebook_changes();
+        assert!(w.host.notebooks.model(&key).is_none());
+        w.host.notebooks.held.push(key.clone());
+        w.add_notebook(uri.to_json(), "interactive", &notebook_data("new"), true, cx);
+        assert!(version != notebook_version(w.host.notebooks.model(&key).unwrap()));
+    });
+    cx.run_until_parked();
+    assert!(old.reply.as_ref().unwrap().is_canceled());
+    assert!(!quit.get(), "the replacement also starts at version zero");
+    let retry = request_quit(&workbench, cx);
+    let new = next_message(&receiver, "$notebookToData");
+    assert_eq!(new.args[1]["$withBuffers"]["cells"][0]["source"], "new");
+    workbench.update(cx, |w, _| {
+        w.host.notebooks.held.clear();
+        w.send_notebook_changes();
+    });
+    cx.run_until_parked();
+    assert!(new.reply.as_ref().unwrap().is_canceled());
+    assert!(retry.get(), "the closed notebook no longer needs a backup");
+    assert_eq!(backups_of(&workbench, cx).len(), 1, "only the text file remains");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test(iterations = 3)]
+fn quit_does_not_wait_for_a_discarded_notebook_serializer_after_save_and_edit(cx: &mut TestAppContext) {
+    save_and_edit_with_a_pending_backup(cx, false);
+}
+
+#[gpui::test(iterations = 3)]
+fn quit_does_not_wait_for_a_saved_notebook_snapshot_when_edited_during_save(cx: &mut TestAppContext) {
+    save_and_edit_with_a_pending_backup(cx, true);
+}
+
+fn save_and_edit_with_a_pending_backup(cx: &mut TestAppContext, edit_before_save_reply: bool) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let uri = Uri::file(&path.to_string_lossy());
+    let key = crate::notebook::uri_string(&uri.to_json());
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let old = pending_notebook_backup(&workbench, &receiver, &uri, cx);
+    assert!(old.cancellable);
+    // Keep frame-based cleanup suspended across the save and the next edit.
+    let mut saved = workbench.update(cx, |w, cx| {
+        w.suspend_backups(true, cx);
+        w.save_notebook(&key, cx)
+    });
+    cx.run_until_parked();
+    answer(next_message(&receiver, "$notebookToData"), json!({ "$vsbuffer": "U0FWRUQ=" }), cx);
+    let write = receiver.try_iter().find_map(|message| message.files).expect("save writes the notebook");
+    if edit_before_save_reply {
+        type_x(&workbench, cx);
+    }
+    write.run(&mut files::disk::Disk);
+    cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(true));
+    assert!(old.reply.as_ref().unwrap().is_canceled());
+    if !edit_before_save_reply {
+        type_x(&workbench, cx);
+    }
+    workbench.update(cx, |w, cx| w.suspend_backups(false, cx));
+
+    let quit = request_quit(&workbench, cx);
+    let current = next_message(&receiver, "$notebookToData");
+    assert_eq!(current.args[1]["$withBuffers"]["cells"][0]["source"], "xxx");
+    answer(current, json!({ "$vsbuffer": "TkVX" }), cx);
+    assert!(quit.get());
+    answer(old, json!({ "$vsbuffer": "T0xE" }), cx);
+    assert_eq!(backups::resolve(&backups_of(&workbench, cx)[0]).unwrap().content, b"NEW");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test(iterations = 3)]
+fn notebook_backups_serialize_edits_and_revert_cancels_the_in_flight_snapshot(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let uri = Uri::file(&path.to_string_lossy());
+    let key = crate::notebook::uri_string(&uri.to_json());
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let first = pending_notebook_backup(&workbench, &receiver, &uri, cx);
+    type_x(&workbench, cx);
+    cx.executor().advance_clock(BACKUP_DELAY);
+    cx.run_until_parked();
+    assert!(!receiver.try_iter().any(|message| message.method == "$notebookToData"), "the first snapshot is still being serialized");
+    answer(first, json!({ "$vsbuffer": "QkFDS1VQ" }), cx);
+    let previous = backups_of(&workbench, cx);
+    assert_eq!(previous.len(), 1);
+    assert_eq!(backups::resolve(&previous[0]).unwrap().content, b"BACKUP");
+
+    cx.executor().advance_clock(BACKUP_DELAY);
+    cx.run_until_parked();
+    let second = next_message(&receiver, "$notebookToData");
+    assert_eq!(second.args[1]["$withBuffers"]["cells"][0]["source"], "xxx");
+    workbench.update(cx, |w, cx| w.revert_notebook(&key, cx));
+    cx.run_until_parked();
+    answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
+    assert!(backups_of(&workbench, cx).is_empty(), "revert discards the previous backup immediately");
+    assert!(second.reply.as_ref().unwrap().is_canceled());
+    workbench.update_in(cx, |w, window, cx| window.focus(&w.editor_focus, cx));
+    type_x(&workbench, cx);
+    cx.executor().advance_clock(BACKUP_DELAY);
+    cx.run_until_parked();
+    let third = next_message(&receiver, "$notebookToData");
+    assert_eq!(third.args[1]["$withBuffers"]["cells"][0]["source"], "xx");
+    answer(second, json!({ "$vsbuffer": "TEFURQ==" }), cx);
+    assert!(backups_of(&workbench, cx).is_empty(), "a late serializer must not restore a reverted backup");
+    answer(third, json!({ "$vsbuffer": "TkVX" }), cx);
+    assert_eq!(backups::resolve(&backups_of(&workbench, cx)[0]).unwrap().content, b"NEW");
+    assert!(workbench.read_with(cx, |w, _| w.lifecycle.backups.text_operations().is_empty()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test(iterations = 3)]
+fn quit_joins_the_notebook_write_before_checking_its_version(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let uri = Uri::file(&path.to_string_lossy());
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let home = workbench.read_with(cx, |w, _| w.lifecycle.backups.home.clone().unwrap());
+    let first = pending_notebook_backup(&workbench, &receiver, &uri, cx);
+    let shut_down = request_quit(&workbench, cx);
+    assert!(!shut_down.get());
+    answer(first, json!({ "$vsbuffer": "QkFDS1VQ" }), cx);
+    assert!(!receiver.try_iter().any(|message| message.method == "$notebookToData"), "the completed version needs no second serialization");
+    assert!(shut_down.get());
+    let files = backups::list(&home);
+    assert_eq!(files.len(), 1);
+    assert_eq!(backups::resolve(&files[0]).unwrap().content, b"BACKUP");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// notebookEditorModel.ts with workingCopyBackupTracker.ts: a dirty notebook backs up the serializer's bytes as a
 /// `notebook/<type>/<type>` working copy, a quit keeps it, the next window opens the notebook in the background
 /// from it (`$dataToNotebook` of the backed up bytes) and dirty, and a revert drops the backup.

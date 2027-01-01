@@ -119,12 +119,11 @@ fn rename_cancellable_releases_mutex_during_backoff_and_rechecks_cancellation() 
     let mut attempts = 0u32;
     let mut sleeps = Vec::new();
     let published = rename_cancellable_with(
-        Path::new("temp"),
-        Path::new("backup"),
         Some(&cancelled),
-        |_, _| {
+        || {
+            assert!(cancelled.try_lock().is_err(), "cancellation cannot race publication");
             attempts += 1;
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            Err(std::io::Error::from_raw_os_error(32))
         },
         |duration| {
             sleeps.push(duration);
@@ -145,12 +144,10 @@ fn rename_cancellable_retries_until_success_when_not_cancelled() {
     let mut attempts = 0u32;
     let mut sleeps = Vec::new();
     let published = rename_cancellable_with(
-        Path::new("temp"),
-        Path::new("backup"),
         Some(&cancelled),
-        |_, _| {
+        || {
             attempts += 1;
-            if attempts < 3 { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) } else { Ok(()) }
+            if attempts < 3 { Err(std::io::Error::from_raw_os_error(5)) } else { Ok(()) }
         },
         |duration| {
             assert!(cancelled.try_lock().is_ok(), "cancellation mutex must be unlocked during backoff");
@@ -162,4 +159,17 @@ fn rename_cancellable_retries_until_success_when_not_cancelled() {
     assert!(published);
     assert_eq!(attempts, 3);
     assert_eq!(sleeps, [std::time::Duration::from_millis(10), std::time::Duration::from_millis(20)]);
+}
+
+#[test]
+fn rename_cancellable_stops_at_the_retry_limit_and_propagates_other_errors() {
+    for (windows, code, expected) in [(true, 33, 6), (true, 2, 1), (false, 32, 1)] {
+        let mut attempts = 0;
+        let error = rename_cancellable_with(None, || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(code))
+        }, |_| {}, windows).unwrap_err();
+        assert_eq!(attempts, expected);
+        assert_eq!(error.raw_os_error(), Some(code));
+    }
 }
