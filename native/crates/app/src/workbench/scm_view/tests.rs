@@ -1621,6 +1621,15 @@ fn scm_repository_and_active_resource_preserve_unc_authority(cx: &mut TestAppCon
         assert_eq!(workbench.scm_repository_of("file", Path::new(r"\\serverB\share\a.txt")).map(|provider| provider.handle), Some(1));
         assert_eq!(workbench.scm_repository_of("file", Path::new(r"\\serverC\share\a.txt")).map(|provider| provider.handle), None);
     });
+    // The verbatim root is the longer string and the shallower folder.
+    workbench.update_in(cx, |workbench, window, cx| {
+        for (handle, root) in [(2, json!({ "scheme": "file", "authority": "?", "path": "/C:/repo" })), (3, json!({ "scheme": "file", "path": "/c:/repo/x" }))] {
+            let input = json!({ "scheme": "vscode-scm", "path": format!("git/scm{handle}/input") });
+            drop(workbench.handle_scm_request("$registerSourceControl", &[json!(handle), Value::Null, json!("git"), json!("Git"), root, Value::Null, input], window, cx));
+        }
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"c:\repo\a.rs")).map(|provider| provider.handle), Some(2));
+        assert_eq!(workbench.scm_repository_of("file", Path::new(r"c:\repo\x\a.rs")).map(|provider| provider.handle), Some(3));
+    });
 
     let open_unc = |cx: &mut VisualTestContext, path: &str| {
         workbench.update(cx, |workbench, _| {

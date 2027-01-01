@@ -81,7 +81,7 @@ pub fn restrict_to_open_editors(query: &mut Query, open_editors: &[PathBuf], wor
     let ignore_case = cfg!(windows);
     let mut folder_queries: Vec<FolderQuery> = Vec::new();
     for file in open_editors.iter().filter(|file| path_included_in_query(query, file)) {
-        let workspace_folder = workspace.folders.iter().map(|folder| folder.path).find(|folder| crate::query::relative_path(folder, file, ignore_case).is_some());
+        let workspace_folder = workspace.folders.iter().map(|folder| folder.path).filter(|folder| crate::query::relative_path(folder, file, ignore_case).is_some()).max_by_key(|folder| folder.components().count());
         let Some(root) = workspace_folder.or_else(|| file.parent()) else { continue };
         let relative = crate::query::relative_path(root, file, ignore_case).expect("root contains the file");
         let index = match folder_queries.iter().position(|folder_query| files::paths_equal(&folder_query.folder, root)) {

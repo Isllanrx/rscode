@@ -772,7 +772,7 @@ impl Workbench {
             .providers
             .iter()
             .filter_map(|provider| uri_parts(&provider.root_uri).ok().filter(|(root_scheme, root)| *root_scheme == scheme && if scheme == "file" { files::path_is_equal_or_parent(path, root) } else { path.starts_with(root) }).map(|(_, root)| (provider, root)))
-            .max_by_key(|(_, root)| root.as_os_str().len())
+            .max_by_key(|(_, root)| root.components().count())
             .map(|(provider, _)| provider)
     }
 

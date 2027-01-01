@@ -1395,19 +1395,25 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
         let mut deleted_roots: Vec<PathBuf> = Vec::new();
         let mut removed_links = Vec::new();
         let mut created_folders = Vec::new();
+        let mut rescanned = HashSet::new();
         {
             let mut watches = watches.lock().unwrap();
             // notify names a change below the link it was given; the watches of the target know it by its real path.
             let links: Vec<(PathBuf, PathBuf)> = watches.values().filter(|watch| watch.registered && watch.root != watch.real_root).map(|watch| (watch.root.clone(), watch.real_root.clone())).collect();
             for mut change in batch {
                 if change.kind == ChangeType::Rescan {
-                    for watch in watches.values() {
-                        if let Some(path) = watch.covers(&change.path) {
-                            covered.push(Change { path, kind: ChangeType::Rescan });
-                        } else if crate::path_is_equal_or_parent(&watch.root, &change.path)
-                            || crate::path_is_equal_or_parent(&watch.real_root, &change.path)
-                        {
-                            covered.push(Change { path: watch.root.clone(), kind: ChangeType::Rescan });
+                    let real = links.iter().filter_map(|(link, target)| Some(target.join(change.path.strip_prefix(link).ok()?)));
+                    for lost in std::iter::once(change.path.clone()).chain(real) {
+                        // An overflow on Windows reports every root once per file target of the folder.
+                        if !rescanned.insert(lost.clone()) {
+                            continue;
+                        }
+                        for watch in watches.values() {
+                            if let Some(path) = watch.covers(&lost) {
+                                covered.push(Change { path, kind: ChangeType::Rescan });
+                            } else if crate::path_is_equal_or_parent(&watch.root, &lost) || crate::path_is_equal_or_parent(&watch.real_root, &lost) {
+                                covered.push(Change { path: watch.root.clone(), kind: ChangeType::Rescan });
+                            }
                         }
                     }
                     continue;
@@ -3462,6 +3468,7 @@ mod tests {
             errors: Weak::new(),
             watch_roots: Weak::new(),
         };
+        let shared = watches.clone();
         let thread = std::thread::spawn(move || deliver_batches(&raw_rx, &watches, &on_changes, &polled));
 
         raw_tx.send(Change { path: PathBuf::from("/w"), kind: Rescan }).unwrap();
@@ -3476,6 +3483,24 @@ mod tests {
             [
                 Change { path: PathBuf::from("/w/project/a.txt"), kind: Deleted },
                 Change { path: PathBuf::from("/w/project/a.txt"), kind: Rescan },
+            ]
+        );
+
+        // The target's own watch knows the folder by its real path.
+        {
+            let mut watches = shared.lock().unwrap();
+            let target = Watch { root: PathBuf::from("/target"), real_root: PathBuf::from("/target"), registered: false, ..watches[&1].clone() };
+            watches.insert(2, Watch { root: PathBuf::from("/link"), registered: true, ..target.clone() });
+            watches.insert(3, target);
+        }
+        raw_tx.send(Change { path: PathBuf::from("/link/sub"), kind: Rescan }).unwrap();
+        let mut batch = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        batch.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            batch,
+            [
+                Change { path: PathBuf::from("/link/sub"), kind: Rescan },
+                Change { path: PathBuf::from("/target/sub"), kind: Rescan },
             ]
         );
 
