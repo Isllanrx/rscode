@@ -98,8 +98,13 @@ fn get_with(service: &str, account: &str, mut read: impl FnMut(&str) -> Result<O
 }
 
 fn mutation_lock_path() -> Result<PathBuf> {
-    let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
-    Ok(PathBuf::from(local_app_data).join(crate::product_name()).join("secrets.lock"))
+    #[cfg(test)]
+    return Ok(std::env::temp_dir().join(format!("rscode-secrets-{}", std::process::id())).join("secrets.lock"));
+    #[cfg(not(test))]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| Error::new(ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+        Ok(PathBuf::from(local_app_data).join(crate::product_name()).join("secrets.lock"))
+    }
 }
 
 /// Held by `set` and `delete`. A file, because a `Local\` mutex does not reach the user's other logon sessions, which
