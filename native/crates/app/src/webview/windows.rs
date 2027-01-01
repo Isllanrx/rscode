@@ -19,7 +19,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_22,
     ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2ExecuteScriptCompletedHandler, ICoreWebView2Settings3, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2ExecuteScriptCompletedHandler, ICoreWebView2PermissionRequestedEventArgs3, ICoreWebView2Settings3, ICoreWebView2WebResourceRequestedEventArgs,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -32,7 +32,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongW, IsChild, IsWindow, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetParent,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongW, IsChild, IsWindow, IsWindowVisible, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetParent,
     SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_DESTROY, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -280,7 +280,7 @@ fn data_folder() -> HSTRING {
     }
 }
 
-fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String) -> windows::core::Result<()> {
+fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String) -> windows::core::Result<()> {
     // SAFETY: WebView2 calls on GPUI's main thread, the thread of every object here.
     unsafe {
         if host.closed.get() {
@@ -313,13 +313,15 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
             })),
             &mut token,
         )?;
+        let page = Rc::new(url::Url::parse(&url).expect("host page URL"));
+        let message_page = page.clone();
         webview.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut source = PWSTR::null();
                 args.Source(&mut source)?;
                 // Only the host page talks to the workbench, not a site the top frame navigated to.
-                if !webview_url_parts(&take_pwstr(source)).is_some_and(|(scheme, ..)| scheme == HOST_SCHEME) {
+                if !super::is_current_host_document(&message_page, &take_pwstr(source)) {
                     return Ok(());
                 }
                 let mut text = PWSTR::null();
@@ -342,18 +344,34 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
             &mut token,
         )?;
 
-        // Allow clipboard read inside the trusted `vscode-webview://` host page so `navigator.clipboard.readText()` works as in Electron.
+        // app.ts permits clipboard reads in webviews. A permission decision must never
+        // persist for later requests from the same origin or from another window.
+        let permission_host = Rc::downgrade(host);
         webview.add_PermissionRequested(
-            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
+            &PermissionRequestedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(sender), Some(args), Some(host)) = (sender, args, permission_host.upgrade()) else { return Ok(()) };
                 let mut kind = Default::default();
                 args.PermissionKind(&mut kind)?;
-                if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
-                    let mut uri = PWSTR::null();
-                    args.Uri(&mut uri)?;
-                    if webview_url_parts(&take_pwstr(uri)).is_some_and(|(scheme, ..)| scheme == HOST_SCHEME) {
-                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
-                    }
+                if kind != COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ || host.closed.get() {
+                    return Ok(());
+                }
+                // Older runtimes cannot limit a grant to one request. Leave the default decision intact.
+                let Ok(scope) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() else { return Ok(()) };
+                scope.SetSavesInProfile(false)?;
+                let mut initiated = windows::core::BOOL::default();
+                args.IsUserInitiated(&mut initiated)?;
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let requester = take_pwstr(uri);
+                let mut source = PWSTR::null();
+                sender.Source(&mut source)?;
+                let document = take_pwstr(source);
+                let focus = GetFocus();
+                let foreground = GetForegroundWindow();
+                let focused = !foreground.is_invalid() && GetAncestor(host.hwnd, GA_ROOT) == foreground && IsWindowVisible(host.hwnd).as_bool()
+                    && !focus.is_invalid() && (focus == host.hwnd || IsChild(host.hwnd, focus).as_bool());
+                if super::allows_clipboard_read(&page, &document, &requester, initiated.as_bool(), focused) {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
                 }
                 Ok(())
             })),

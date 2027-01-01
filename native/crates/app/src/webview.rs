@@ -427,9 +427,22 @@ fn is_subdomain(host: &str, site: &str) -> bool {
 /// Compare the sender with the `vscode-webview:` origin assigned to this webview by `host_page_url`.
 /// `url::Url::origin()` returns a fresh `Origin::Opaque` on every parse of a non-special scheme, so compare the
 /// scheme, host and port directly.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 fn is_host_page(expected: &url::Url, sender: &str) -> bool {
     url::Url::parse(sender).is_ok_and(|url| url.scheme() == HOST_SCHEME && url.host_str().is_some() && url.host_str() == expected.host_str() && url.port() == expected.port())
+}
+
+/// WebView2 sends the top document URL for a host message. A fragment does not change the document.
+#[cfg(any(target_os = "windows", test))]
+fn is_current_host_document(page: &url::Url, document: &str) -> bool {
+    document.split_once('#').map_or(document, |(url, _)| url) == page.as_str()
+}
+
+/// WebView2 reports the requester's origin separately from the top-level page. A different
+/// top-level URL can share an extension origin, so the active document must also match.
+#[cfg(any(target_os = "windows", test))]
+fn allows_clipboard_read(page: &url::Url, document: &str, requester: &str, user_initiated: bool, focused: bool) -> bool {
+    user_initiated && focused && is_current_host_document(page, document) && is_host_page(page, requester)
 }
 
 /// base/browser/iframe.ts `parentOriginHash`: SHA-256 of `{"parentOrigin":…,"salt":…}` in base 32, 52 digits.
@@ -1036,6 +1049,24 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_read_requires_a_focused_gesture_in_the_assigned_webview() {
+        let document = host_page_url("view", "salt", "extension");
+        let page = url::Url::parse(&document).unwrap();
+        let origin = document.split_once("/index.html").unwrap().0;
+        assert!(is_current_host_document(&page, &format!("{document}#section")));
+        assert!(!is_current_host_document(&page, &document.replace("/index.html", "/other.html")));
+        assert!(!is_current_host_document(&page, &document.replace("/index.html", "/a/../index.html")));
+        assert!(!is_current_host_document(&page, &format!("{origin}/index.html")));
+        assert!(allows_clipboard_read(&page, &document, origin, true, true));
+        assert!(!allows_clipboard_read(&page, &document, origin, false, true));
+        assert!(!allows_clipboard_read(&page, &document, origin, true, false));
+        assert!(!allows_clipboard_read(&page, &document, &host_page_url("other", "other-salt", "extension"), true, true));
+        assert!(!allows_clipboard_read(&page, &host_page_url("other", "salt", "extension"), origin, true, true));
+        assert!(!allows_clipboard_read(&page, &document, &format!("{origin}:8443"), true, true));
+        assert!(!allows_clipboard_read(&page, &document, "about:blank", true, true));
+    }
 
     #[test]
     fn host_messages_use_the_origin_assigned_to_the_view() {
