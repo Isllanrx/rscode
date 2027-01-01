@@ -1,9 +1,8 @@
-//! Win32 calls on GPUI's windows.
+//! Win32 window state and system certificate queries.
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Security::Cryptography::{CERT_CONTEXT, CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
 };
@@ -22,40 +21,75 @@ pub fn is_minimized(window: &Window) -> bool {
     hwnd(window).is_some_and(|hwnd| unsafe { IsIconic(hwnd) } != 0)
 }
 
-/// DER-encoded certificates from the Windows `ROOT` and `CA` system stores for TLS proxy verification.
+/// Only a chain consisting of one system-trusted root can supply a trust anchor. Exporting an intermediate
+/// from the CA store as a new root would omit the checks above it in the extension host.
+fn trusted_root(error_status: u32, chain_count: u32, element_count: u32) -> bool {
+    error_status == 0 && chain_count == 1 && element_count == 1
+}
+
+/// Ask the Windows chain engine to apply the local trust, time, distrust and server authentication policies.
+/// Test builds never open the system store.
+#[cfg(not(test))]
 pub fn system_root_certificates_der() -> Vec<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, CERT_CHAIN_PARA, CertCloseStore,
+        CertEnumCertificatesInStore, CertFreeCertificateChain, CertGetCertificateChain, CertOpenSystemStoreW,
+    };
+
     let mut certs = Vec::new();
-    for store_name in ["ROOT", "CA"] {
-        let wide: Vec<u16> = store_name.encode_utf16().chain([0]).collect();
-        // SAFETY: `wide` is NUL-terminated UTF-16; `CertOpenSystemStoreW` returns a store handle closed below.
-        let store = unsafe { CertOpenSystemStoreW(0, wide.as_ptr()) };
-        if store.is_null() {
+    let name: Vec<_> = "ROOT".encode_utf16().chain([0]).collect();
+    // SAFETY: name is NUL-terminated UTF-16 and lives through the call. The handle is closed once below.
+    let store = unsafe { CertOpenSystemStoreW(0, name.as_ptr()) };
+    if store.is_null() {
+        return certs;
+    }
+    // szOID_PKIX_KP_SERVER_AUTH, the TLS server authentication enhanced key usage.
+    let mut oid = *b"1.3.6.1.5.5.7.3.1\0";
+    let mut usage = oid.as_mut_ptr();
+    let mut parameters = CERT_CHAIN_PARA { cbSize: size_of::<CERT_CHAIN_PARA>() as u32, ..Default::default() };
+    parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+    parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &mut usage;
+    let flags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
+    let mut certificate = std::ptr::null();
+    loop {
+        // SAFETY: the open store owns the enumeration. Passing back the previous context releases it, including at the end.
+        certificate = unsafe { CertEnumCertificatesInStore(store, certificate) };
+        if certificate.is_null() {
+            break;
+        }
+        let mut chain = Default::default();
+        // SAFETY: the enumerated certificate, parameters, usage pointer and OID stay live through this synchronous
+        // call. Null arguments select the default engine, current time and no additional store.
+        let built = unsafe {
+            CertGetCertificateChain(Default::default(), certificate, std::ptr::null(), Default::default(), &parameters, flags, std::ptr::null_mut(), &mut chain)
+        };
+        if built == 0 || chain.is_null() {
             continue;
         }
-        let mut prev: *const CERT_CONTEXT = std::ptr::null();
-        loop {
-            // SAFETY: `store` is open and `prev` is null or the previous context returned by this loop.
-            let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
-            if ctx.is_null() {
-                break;
-            }
-            // SAFETY: `ctx` is non-null; `pbCertEncoded` is valid for `cbCertEncoded` bytes while `ctx` is alive.
-            let der = unsafe {
-                let record = &*ctx;
-                if !record.pbCertEncoded.is_null() && record.cbCertEncoded > 0 {
-                    Some(std::slice::from_raw_parts(record.pbCertEncoded, record.cbCertEncoded as usize).to_vec())
-                } else {
-                    None
-                }
+        // SAFETY: a successful chain context owns cChain simple-chain pointers until CertFreeCertificateChain.
+        let trusted = unsafe {
+            let chain = &*chain;
+            let elements = if chain.cChain == 1 && !chain.rgpChain.is_null() && !(*chain.rgpChain).is_null() {
+                (**chain.rgpChain).cElement
+            } else {
+                0
             };
-            if let Some(der) = der {
-                certs.push(der);
+            trusted_root(chain.TrustStatus.dwErrorStatus, chain.cChain, elements)
+        };
+        // SAFETY: the chain belongs to this loop iteration and is no longer borrowed.
+        unsafe { CertFreeCertificateChain(chain) };
+        if trusted {
+            // SAFETY: enumeration keeps the certificate and cbCertEncoded bytes alive until the next iteration.
+            unsafe {
+                let record = &*certificate;
+                if !record.pbCertEncoded.is_null() && record.cbCertEncoded > 0 {
+                    certs.push(std::slice::from_raw_parts(record.pbCertEncoded, record.cbCertEncoded as usize).to_vec());
+                }
             }
-            prev = ctx;
         }
-        // SAFETY: `store` is a valid handle opened above and closed once.
-        unsafe { CertCloseStore(store, 0) };
     }
+    // SAFETY: this is the one close of the open store, after the enumeration released its final context.
+    unsafe { CertCloseStore(store, 0) };
     certs
 }
 
@@ -75,9 +109,20 @@ pub fn set_always_on_top(window: &Window, on_top: bool) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn system_root_store_yields_der_certificates() {
-        let certs = super::system_root_certificates_der();
-        assert!(!certs.is_empty());
-        assert!(certs.iter().all(|der| der.first() == Some(&0x30)));
+    fn only_a_trusted_single_certificate_chain_can_supply_a_tls_root() {
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_TRUST_IS_EXPLICIT_DISTRUST, CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_NOT_VALID_FOR_USAGE,
+            CERT_TRUST_IS_REVOKED, CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+        };
+        assert!(super::trusted_root(0, 1, 1));
+        assert!(!super::trusted_root(0, 1, 2));
+        assert!(!super::trusted_root(0, 0, 0));
+        assert!(!super::trusted_root(0, 2, 1));
+        for error in [
+            CERT_TRUST_IS_EXPLICIT_DISTRUST, CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_NOT_VALID_FOR_USAGE,
+            CERT_TRUST_IS_REVOKED, CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+        ] {
+            assert!(!super::trusted_root(error, 1, 1));
+        }
     }
 }

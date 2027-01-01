@@ -200,23 +200,24 @@ impl Workbench {
             cx.open_url(href);
             return;
         }
-        let target = external_browser_target(browser, std::env::consts::OS).to_owned();
-        let browser = browser.to_owned();
-        let href = href.to_owned();
-        cx.spawn(async move |_, cx| {
-            let launch_target = target.clone();
-            let launch_href = href.clone();
-            let launched = cx
-                .background_executor()
-                .spawn(async move { !browser_path_missing(&launch_target) && launch_external_browser(&launch_target, &launch_href) })
-                .await;
-            if !launched {
-                eprintln!("[opener] cannot open {href} in {browser}");
-                let _ = cx.update(|cx| cx.open_url(&href));
-            }
-        })
-        .detach();
+        open_in_browser(browser, href, cx);
     }
+}
+
+fn open_in_browser(browser: &str, href: &str, cx: &mut gpui::App) {
+    let target = external_browser_target(browser, std::env::consts::OS).to_owned();
+    let href = href.to_owned();
+    let launch_href = href.clone();
+    let launched = cx.background_executor().spawn(async move {
+        !browser_path_missing(&target) && launch_external_browser(&target, &launch_href).await
+    });
+    cx.spawn(async move |cx| {
+        if !launched.await {
+            eprintln!("[opener] cannot start the configured browser, opening the URL in the default browser");
+            cx.update(|cx| cx.open_url(&href));
+        }
+    })
+    .detach();
 }
 
 /// nativeHostMainService.ts `openExternalBrowser`: resolves cross-platform browser aliases from the `open` package.
@@ -277,7 +278,7 @@ fn quote_windows_argument(arg: &str) -> String {
     quoted
 }
 
-fn launch_external_browser(target: &str, href: &str) -> bool {
+async fn launch_external_browser(target: &str, href: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open").args(["-a", target, href]).status().is_ok_and(|status| status.success())
@@ -300,13 +301,26 @@ fn launch_external_browser(target: &str, href: &str) -> bool {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let Ok(mut child) = std::process::Command::new(target).arg(href).spawn() else {
-            return false;
-        };
-        let _ = std::thread::Builder::new().name("reap-browser".into()).spawn(move || {
-            let _ = child.wait();
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+
+        // A new browser may stay alive until the user quits it. Keep the wait off the executor. As in
+        // nativeHostMainService.ts, report the first stderr data immediately, then drain and reap the child.
+        let mut command = Command::new(target);
+        command.arg(href).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let (result, launched) = oneshot::channel();
+        let worker = std::thread::Builder::new().name("reap-browser".into()).spawn(move || {
+            let Ok(mut child) = command.spawn() else { return };
+            let mut stderr = child.stderr.take().expect("piped browser stderr");
+            if stderr.read_exact(&mut [0]).is_ok() {
+                let _ = result.send(false);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                let _ = child.wait();
+            } else {
+                let _ = result.send(child.wait().is_ok_and(|status| status.success()));
+            }
         });
-        true
+        worker.is_ok() && launched.await.unwrap_or(false)
     }
 }
 
@@ -1012,6 +1026,26 @@ mod tests {
         assert!(browser_path_missing(r"C:\definitely-missing\browser.exe"));
         assert!(browser_path_missing("/definitely-missing/browser"));
         assert!(!browser_path_missing("chrome"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn linux_browser_launch_failures_use_the_default_opener(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        cx.executor().allow_parking();
+        // An existing directory fails at spawn. The local false utility starts but exits unsuccessfully.
+        // Neither can open a URL. GPUI's test platform records the fallback without using the desktop.
+        for (target, href) in [(env!("CARGO_MANIFEST_DIR"), "https://example.invalid/spawn"), ("/bin/false", "https://example.invalid/exit")] {
+            assert!(!browser_path_missing(target));
+            cx.update(|cx| open_in_browser(target, href, cx));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cx.opened_url().as_deref() != Some(href) && Instant::now() < deadline {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(cx.opened_url().as_deref(), Some(href));
+        }
     }
 
     #[test]

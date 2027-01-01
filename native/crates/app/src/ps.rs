@@ -186,16 +186,17 @@ mod windows {
                 let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
                 let capacity = buffer.len() * size_of::<u64>();
                 match NtQueryInformationProcess(process, ProcessCommandLineInformation, buffer.as_mut_ptr().cast(), capacity as u32, &mut length) {
-                    0 if (length as usize) >= size_of::<UNICODE_STRING>() => {
+                    0 if (size_of::<UNICODE_STRING>()..=capacity).contains(&(length as usize)) => {
                         let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
                         let base = buffer.as_ptr() as usize;
-                        let end = base + capacity;
+                        let end = base + length as usize;
                         let ptr = text.Buffer as usize;
                         let byte_len = usize::from(text.Length);
                         if !text.Buffer.is_null()
                             && byte_len > 0
+                            && byte_len.is_multiple_of(size_of::<u16>())
                             && ptr.is_multiple_of(align_of::<u16>())
-                            && ptr >= base
+                            && ptr >= base + size_of::<UNICODE_STRING>()
                             && ptr.checked_add(byte_len).is_some_and(|tail| tail <= end)
                         {
                             String::from_utf16_lossy(std::slice::from_raw_parts(text.Buffer, byte_len / 2))

@@ -97,35 +97,13 @@ pub struct Expression {
     resolved: HashMap<String, ResolvedValue>,
 }
 
-/// The platform overlay key (`"windows"`, `"osx"`, `"linux"`) for an OS name (`std::env::consts::OS`).
-pub fn platform_section_for(os: &str) -> &'static str {
-    match os {
-        "windows" => "windows",
-        "macos" => "osx",
-        _ => "linux",
-    }
-}
-
-/// Environment lookup following host casing rules (`windows` folds ASCII case).
-pub fn env_var_on<'a>(map: &'a HashMap<String, String>, name: &str, windows: bool) -> Option<&'a str> {
-    map.get(name)
-        .or_else(|| windows.then(|| map.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value)).flatten())
-        .map(String::as_str)
-}
-
 impl Expression {
-    /// `ConfigurationResolverExpression.parse`: copies `value`, applies the active OS keys over the top level and
+    /// `ConfigurationResolverExpression.parse`: copies `value`, applies the `osx` keys over the top level and
     /// drops `windows`, `osx` and `linux`.
     pub fn parse(value: &Value) -> Self {
-        Self::parse_on(value, std::env::consts::OS)
-    }
-
-    /// `parse` for an explicit OS name (`"windows"`, `"macos"`, `"linux"`), so tests check every overlay on any host.
-    pub fn parse_on(value: &Value, os: &str) -> Self {
         let mut root = value.clone();
         if let Value::Object(object) = &mut root {
-            let platform_key = platform_section_for(os);
-            if let Some(Value::Object(platform)) = object.get(platform_key).cloned() {
+            if let Some(Value::Object(platform)) = object.get("osx").cloned() {
                 for (key, value) in platform {
                     object.insert(key, value);
                 }
@@ -314,8 +292,7 @@ pub fn evaluate(variable: &Variable, folder: Option<&str>, context: &Context, en
             let Some(argument) = argument else {
                 return Err(error("env", format!("Variable {id} can not be resolved because no environment variable name is given.")));
             };
-            let map = env.unwrap_or(&context.env);
-            env_var_on(map, argument, cfg!(windows)).unwrap_or_default().to_string()
+            env.unwrap_or(&context.env).get(argument).cloned().unwrap_or_default()
         }
         "config" => {
             let Some(argument) = argument else {
@@ -425,16 +402,8 @@ pub fn js_number(number: f64) -> String {
 }
 
 /// base/common/path.ts is `win32` on Windows, which also splits at `\`.
-fn is_separator_on(character: char, windows: bool) -> bool {
-    character == '/' || (windows && character == '\\')
-}
-
 fn is_separator(character: char) -> bool {
-    is_separator_on(character, cfg!(windows))
-}
-
-fn is_drive_prefix(part: &str) -> bool {
-    part.len() == 2 && part.as_bytes()[0].is_ascii_alphabetic() && part.as_bytes()[1] == b':'
+    character == '/' || (cfg!(windows) && character == '\\')
 }
 
 /// Node's `path.posix.basename`.
@@ -443,26 +412,12 @@ fn basename(path: &str) -> &str {
     trimmed.rsplit(is_separator).next().unwrap_or_default()
 }
 
-/// Node's `path.posix.dirname` (`path.win32.dirname` on Windows).
+/// Node's `path.posix.dirname`.
 fn dirname(path: &str) -> &str {
-    dirname_on(path, cfg!(windows))
-}
-
-fn dirname_on(path: &str, windows: bool) -> &str {
-    let trimmed = path.trim_end_matches(|c| is_separator_on(c, windows));
-    if windows && is_drive_prefix(trimmed) {
-        return path;
-    }
-    match trimmed.rfind(|c| is_separator_on(c, windows)) {
+    let trimmed = path.trim_end_matches(is_separator);
+    match trimmed.rfind(is_separator) {
         Some(0) => "/",
-        Some(index) => {
-            let prefix = &trimmed[..index];
-            if windows && is_drive_prefix(prefix) {
-                &trimmed[..=index]
-            } else {
-                prefix
-            }
-        }
+        Some(index) => &trimmed[..index],
         None if path.starts_with('/') => "/",
         None => ".",
     }
@@ -477,25 +432,13 @@ fn extname(path: &str) -> &str {
     }
 }
 
-/// Node's `path.posix.relative` for absolute paths; `win32.relative` on Windows ignores case and keeps cross-drive paths absolute.
+/// Node's `path.posix.relative` for absolute paths; `win32.relative` on Windows ignores case.
 fn relative(from: &str, to: &str) -> String {
-    relative_on(from, to, std::path::MAIN_SEPARATOR_STR, cfg!(windows))
-}
-
-fn relative_on(from: &str, to: &str, sep: &str, windows: bool) -> String {
-    let from_parts: Vec<&str> = from.split(|c| is_separator_on(c, windows)).filter(|part| !part.is_empty()).collect();
-    let to_parts: Vec<&str> = to.split(|c| is_separator_on(c, windows)).filter(|part| !part.is_empty()).collect();
-    if windows
-        && let (Some(a), Some(b)) = (from_parts.first(), to_parts.first())
-        && is_drive_prefix(a)
-        && is_drive_prefix(b)
-        && !a.eq_ignore_ascii_case(b)
-    {
-        return to.to_string();
-    }
-    let same = |(from, to): &(&&str, &&str)| if windows { from.eq_ignore_ascii_case(to) } else { from == to };
-    let common = from_parts.iter().zip(&to_parts).take_while(same).count();
-    let mut parts = vec![".."; from_parts.len() - common];
-    parts.extend(&to_parts[common..]);
-    parts.join(sep)
+    let from: Vec<&str> = from.split(is_separator).filter(|part| !part.is_empty()).collect();
+    let to: Vec<&str> = to.split(is_separator).filter(|part| !part.is_empty()).collect();
+    let same = |(from, to): &(&&str, &&str)| if cfg!(windows) { from.eq_ignore_ascii_case(to) } else { from == to };
+    let common = from.iter().zip(&to).take_while(same).count();
+    let mut parts = vec![".."; from.len() - common];
+    parts.extend(&to[common..]);
+    parts.join(std::path::MAIN_SEPARATOR_STR)
 }

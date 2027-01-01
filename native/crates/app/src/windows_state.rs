@@ -41,7 +41,7 @@ impl WindowState {
     }
 }
 
-/// `IWindowUIState`: the mode, and the bounds in points from the top left of the display.
+/// `IWindowUIState`: the mode and GPUI bounds in points, relative to the virtual desktop on Windows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiState {
     pub mode: u64,
@@ -225,67 +225,59 @@ pub fn is_minimized(window: &Window) -> bool {
     }
 }
 
-/// `validateWindowState`: the display and bounds to open a restored window with, none when its display is gone or
-/// the bounds lie off it.
+/// `validateWindowState`: the display and bounds to open a restored window with.
 pub fn window_bounds(ui: UiState, cx: &App) -> Option<(DisplayId, WindowBounds)> {
-    let displays: Vec<(DisplayId, Bounds<Pixels>, Bounds<Pixels>)> = cx
-        .displays()
-        .into_iter()
-        .map(|display| (display.id(), display.bounds(), display.visible_bounds()))
-        .collect();
-    validate_window_bounds(cfg!(target_os = "windows"), ui, &displays)
+    if crate::keybindings::OS == Os::Windows {
+        let displays: Vec<_> = cx.displays().into_iter().map(|display| (display.id(), display.bounds(), display.visible_bounds())).collect();
+        return windows_window_bounds(ui, &displays);
+    }
+    let display = cx.find_display(DisplayId::new(ui.display?))?;
+    let bounds = restored_bounds(ui);
+    on_display(crate::keybindings::OS, display.bounds(), bounds.get_bounds()).then_some((display.id(), bounds))
 }
 
-fn validate_window_bounds(windows: bool, mut ui: UiState, displays: &[(DisplayId, Bounds<Pixels>, Bounds<Pixels>)]) -> Option<(DisplayId, WindowBounds)> {
+fn restored_bounds(ui: UiState) -> WindowBounds {
+    let bounds = Bounds::new(point(px(ui.x as f32), px(ui.y as f32)), size(px(ui.width as f32), px(ui.height as f32)));
+    match ui.mode {
+        MAXIMIZED => WindowBounds::Maximized(bounds),
+        FULLSCREEN => WindowBounds::Fullscreen(bounds),
+        _ => WindowBounds::Windowed(bounds),
+    }
+}
+
+/// windows.ts `WindowStateValidator`: keep 128 pixels in reach on a single display. On a multi-monitor
+/// desktop the saved coordinates can be negative, and the same monitor may now have a different id.
+fn windows_window_bounds(mut ui: UiState, displays: &[(DisplayId, Bounds<Pixels>, Bounds<Pixels>)]) -> Option<(DisplayId, WindowBounds)> {
     if ui.width <= 0. || ui.height <= 0. || !ui.x.is_finite() || !ui.y.is_finite() || !ui.width.is_finite() || !ui.height.is_finite() {
         return None;
     }
-    let to_bounds = |ui: &UiState| Bounds::new(point(px(ui.x as f32), px(ui.y as f32)), size(px(ui.width as f32), px(ui.height as f32)));
-    let wrap = |ui: &UiState| {
-        let bounds = to_bounds(ui);
-        match ui.mode {
-            MAXIMIZED => WindowBounds::Maximized(bounds),
-            FULLSCREEN => WindowBounds::Fullscreen(bounds),
-            _ => WindowBounds::Windowed(bounds),
+    if let [(id, full_bounds, work_area)] = displays {
+        let area = if work_area.size.width > px(0.) && work_area.size.height > px(0.) { work_area } else { full_bounds };
+        let clamp = |position: f64, length: f64, origin: Pixels, size: Pixels| {
+            let origin = f64::from(f32::from(origin));
+            let size = f64::from(f32::from(size));
+            let length = length.min(size);
+            let position = if position > origin + size - 128. { origin + size - length } else { position };
+            (position.max(origin), length)
+        };
+        if area.size.width > px(0.) && area.size.height > px(0.) {
+            (ui.x, ui.width) = clamp(ui.x, ui.width, area.origin.x, area.size.width);
+            (ui.y, ui.height) = clamp(ui.y, ui.height, area.origin.y, area.size.height);
         }
-    };
-    if windows {
-        if let [(id, full_bounds, work_area)] = displays {
-            let area = if f32::from(work_area.size.width) > 0. && f32::from(work_area.size.height) > 0. { *work_area } else { *full_bounds };
-            let (ax, ay, aw, ah) = (
-                f64::from(f32::from(area.origin.x)),
-                f64::from(f32::from(area.origin.y)),
-                f64::from(f32::from(area.size.width)),
-                f64::from(f32::from(area.size.height)),
-            );
-            ui.width = ui.width.min(aw);
-            ui.height = ui.height.min(ah);
-            ui.x = ui.x.max(ax);
-            ui.y = ui.y.max(ay);
-            if aw > 128. && ui.x > ax + aw - 128. {
-                ui.x = ax + aw - ui.width;
-            }
-            if ah > 128. && ui.y > ay + ah - 128. {
-                ui.y = ay + ah - ui.height;
-            }
-            ui.x = ui.x.max(ax);
-            ui.y = ui.y.max(ay);
-            return Some((*id, wrap(&ui)));
-        }
-        let bounds = to_bounds(&ui);
-        let (id, _, _) = ui
-            .display
-            .and_then(|id| displays.iter().find(|(did, display_bounds, _)| u64::from(*did) == id && display_bounds.intersects(&bounds)))
-            .or_else(|| displays.iter().find(|(_, display_bounds, _)| display_bounds.intersects(&bounds)))?;
-        return Some((*id, wrap(&ui)));
+        return Some((*id, restored_bounds(ui)));
     }
-    let wanted = DisplayId::new(ui.display?);
-    let (_, display_bounds, _) = displays.iter().find(|(id, _, _)| *id == wanted)?;
-    let bounds = to_bounds(&ui);
-    if !Bounds::new(point(px(0.), px(0.)), display_bounds.size).intersects(&bounds) {
-        return None;
-    }
-    Some((wanted, wrap(&ui)))
+    let bounds = restored_bounds(ui);
+    let (id, _, _) = displays
+        .iter()
+        .filter(|(_, display, _)| on_display(Os::Windows, *display, bounds.get_bounds()))
+        .min_by_key(|(id, _, _)| Some(u64::from(*id)) != ui.display)?;
+    Some((*id, bounds))
+}
+
+fn on_display(os: Os, display: Bounds<Pixels>, bounds: Bounds<Pixels>) -> bool {
+    // Windows' WM_MOVE and WindowsDisplay use the same desktop origin. AppKit reports display-relative bounds.
+    let origin = if os == Os::Windows { display.origin } else { point(px(0.), px(0.)) };
+    Bounds::new(origin, display.size).intersects(&bounds)
 }
 
 pub(crate) fn storage_file(user_data: &Path) -> PathBuf {
@@ -412,6 +404,15 @@ mod tests {
     }
 
     #[test]
+    fn windows_restores_a_window_on_a_display_above_the_primary() {
+        let display = Bounds::new(point(px(-1038.), px(-1080.)), size(px(1920.), px(1080.)));
+        let window = |x, y| Bounds::new(point(px(x), px(y)), size(px(800.), px(600.)));
+        assert!(on_display(Os::Windows, display, window(-900., -1000.)));
+        assert!(!on_display(Os::Windows, display, window(100., 100.)));
+        assert!(on_display(Os::Macintosh, display, window(100., 100.)));
+    }
+
+    #[test]
     fn a_default_new_window_follows_native_full_screen_only_on_mac() {
         let bounds = Bounds::new(point(px(100.), px(50.)), size(px(1024.), px(768.)));
         let previous = Bounds::new(point(px(20.), px(40.)), size(px(800.), px(600.)));
@@ -480,12 +481,12 @@ mod tests {
         let primary = (DisplayId::new(1), Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))), Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.))));
         let left = (DisplayId::new(2), Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.))), Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.))));
         let left_ui = UiState { mode: NORMAL, display: Some(999), x: -1600., y: 100., width: 1024., height: 768., minimized: false };
-        let (id, restored) = validate_window_bounds(true, left_ui, &[primary, left]).unwrap();
+        let (id, restored) = windows_window_bounds(left_ui, &[primary, left]).unwrap();
         assert_eq!((id, restored.get_bounds()), (DisplayId::new(2), Bounds::new(point(px(-1600.), px(100.)), size(px(1024.), px(768.)))));
 
-        let (_, clamped) = validate_window_bounds(true, UiState { x: -1600., y: 1200., width: 2400., height: 1200., ..left_ui }, &[primary]).unwrap();
+        let (_, clamped) = windows_window_bounds(UiState { x: -1600., y: 1200., width: 2400., height: 1200., ..left_ui }, &[primary]).unwrap();
         assert_eq!(clamped.get_bounds(), Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.))));
-        let (_, right_clamped) = validate_window_bounds(true, UiState { x: 1850., y: 50., width: 800., height: 600., ..left_ui }, &[primary]).unwrap();
+        let (_, right_clamped) = windows_window_bounds(UiState { x: 1850., y: 50., width: 800., height: 600., ..left_ui }, &[primary]).unwrap();
         assert_eq!(right_clamped.get_bounds(), Bounds::new(point(px(1120.), px(50.)), size(px(800.), px(600.))));
     }
 }

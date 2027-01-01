@@ -5,6 +5,10 @@
 // A GUI binary as Electron's, so a start from Explorer opens no console; cli::route_stdio_to_console finds the terminal's.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(not(test))]
+#[macro_use(eprintln, println)]
+extern crate stdio;
+
 #[cfg_attr(not(test), expect(dead_code, reason = "the code action menu of milestone 13 is its first desktop caller"))]
 mod action_list;
 mod app_icon;
@@ -164,6 +168,11 @@ pub(crate) fn guess_compositor() -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn missing_display() -> bool {
+    std::env::var_os("GPUI_HEADLESS").is_none() && guess_compositor() == "headless"
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -199,7 +208,7 @@ fn main() {
 
 fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
     perf::mark("code/didStartMain");
-    let args: Vec<String> = std::env::args().collect();
+    let args = argv::protocol_url_args(std::env::args().collect());
     #[cfg(target_os = "macos")]
     if let Some(cwd) = std::env::var_os(update::install::RELAUNCH_CWD) {
         // SAFETY: still single-threaded. Do not pass the updater's directory to child processes.
@@ -255,7 +264,7 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
     workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
     zed_extensions::set_cache_directory(user_data.join("CachedData/zed-extensions"));
     treesitter::set_module_cache_directory(user_data.join("CachedData/tree-sitter"));
-    log_panics_to(exthost::session::window_logs_path(&user_data).parent().expect("a session folder").join("main.log"));
+    log_panics_to(main_log_path(&user_data));
     if args.iter().any(|arg| arg == "--version" || arg == "-v") {
         println!("{}", cli::version_message());
         return Ok(());
@@ -265,10 +274,17 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
         diagnostics::print_status(&socket);
         return Ok(());
     }
-    if launch::send_to_running_instance(&socket, &args, &working_dir) {
+    if launch::send_to_running_instance(&socket, &args, &working_dir)? {
         return Ok(());
     }
-    let launches = launch::listen(&socket);
+    // A shell without a display can forward to an existing window, but must not claim the socket itself.
+    #[cfg(target_os = "linux")]
+    if missing_display() {
+        anyhow::bail!("Missing X server or $DISPLAY");
+    }
+    let Some(launches) = launch::listen_or_forward(&socket, &args, &working_dir).with_context(|| format!("claiming {}", socket.display()))? else {
+        return Ok(());
+    };
     let screenshot = flag_value("--screenshot").map(PathBuf::from);
     let screenshot_input = flag_value("--screenshot-input").unwrap_or_default();
     // Typed before the capture, as port/tools/reference/ref-screenshot types KEYS into the reference.
@@ -299,8 +315,8 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
     // opens an empty window with the file.
     let command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
     let development = ExtensionDevelopment::from_args(&args)?;
-    // An unbundled build gets no `open-url` event: `--open-url <url>` hands the url in.
-    let open_url = flag_value("--open-url");
+    // app.ts `resolveInitialProtocolUrls`: Windows and Linux pass the URL on the command line.
+    let open_url = parsed.protocol_url().map_err(anyhow::Error::msg)?;
     let shell_env_error = apply_shell_env(args.iter().any(|arg| arg == "--force-disable-user-env"), &user_data);
     #[cfg(target_os = "linux")]
     use_shared_memory_webview_frames();
@@ -320,6 +336,7 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
     UserExtensions::new(extensions_folder.clone(), &VERSION).clean_up()?;
     // storageMainService.ts: no storage during extension tests, so each test run starts empty.
     let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
+    let hidden_window_mode = launch::is_hidden_window_mode(parsed.flag("hidden-window"), extension_tests);
     let shared_storage = match extension_tests {
         true => Arc::new(Mutex::new(storage::Storage::in_memory())),
         // Port decision: in portable mode the shared data stays in `<portable>/shared-data` too.
@@ -336,7 +353,7 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
     touch_bar::ignore_stale_finder_observations();
     let application = application();
     application.on_reopen(reopen);
-    // app.ts `open-url` and `open-file`: the bundle's CFBundleURLTypes route `code-oss://` urls here, its
+    // app.ts `open-url` and `open-file`: the bundle's CFBundleURLTypes route `rscode://` urls here, its
     // CFBundleDocumentTypes the files and folders opened from Finder or dropped on the Dock as `file://` urls.
     let (url_sender, mut urls) = futures::channel::mpsc::unbounded::<Vec<String>>();
     application.on_open_urls(move |opened| drop(url_sender.unbounded_send(opened)));
@@ -375,8 +392,17 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
         .detach();
         cx.set_global(user_data_profile::UserDataProfilesService::load(&app.user_data, &app.user_extensions_folder));
         cx.set_global(app);
-        #[cfg(target_os = "macos")]
-        workbench::watch_macos_quit(cx);
+        if hidden_window_mode {
+            cx.set_global(launch::HiddenWindowMode);
+        }
+        // The Dock on macOS and the session end on Windows quit through the app's quit callback, not the workbench's Quit command.
+        workbench::watch_app_quit(cx);
+        // app.focus({ steal: true }) before the first window: on macOS AppKit ignores an activation requested after the
+        // key window is already ordered front (workbench/host.rs activate_window has the mechanism).
+        let hidden_application = exact_restore.is_some_and(|exact| exact.hide_application);
+        if !hidden_application && !hidden_window_mode {
+            cx.activate(true);
+        }
         for window in restored {
             open_window_or_log(restored_request(window), cx);
         }
@@ -387,7 +413,7 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
                 log_fatal_error(Some(&main_log_path(&cx.global::<AppState>().user_data)), &failure);
                 std::process::exit(1);
             }
-            if let Some(handle) = files_window {
+            if let Some(handle) = files_window.filter(|_| !hidden_window_mode) {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
         }
@@ -398,21 +424,21 @@ fn run(main_log: &mut Option<PathBuf>) -> anyhow::Result<()> {
             let _ = handle.update(cx, |workbench, window, cx| workbench.show_resolve_shell_env_error(message, window, cx));
         }
         workbench::menubar::install(cx);
-        if let Some(launches) = launches {
-            launch::handle_launches(launches, cx);
-        }
+        launch::handle_launches(launches, cx);
         // windowsMainService.ts `open`: an exact restore of a hidden app hides it again.
-        if exact_restore.is_some_and(|exact| exact.hide_application) {
+        if hidden_application {
             cx.hide();
-        } else {
-            cx.activate(true);
         }
     });
     // extensionHostStarter.ts `onWillShutdown`: the windows are closed; the extension hosts get their grace time to run
     // `deactivate` and exit before the process does. A launch meanwhile starts an instance of its own (main.ts unlinks
     // the instance lockfile on shutdown too).
-    launch::shutdown();
+    if let Err(error) = launch::shutdown() {
+        eprintln!("[launch] releasing the listener: {error}");
+    }
     exthost::wait_for_exits();
+    // What the extensions stored in `deactivate`.
+    storage::flush_all();
     Ok(())
 }
 
@@ -438,7 +464,7 @@ pub(crate) struct WindowRequest {
     pub files: workbench::command_line::FilesToOpen,
     pub development: Option<ExtensionDevelopment>,
     pub host_debug: ExtensionHostDebug,
-    open_url: Option<String>,
+    open_url: Option<argv::ProtocolUrl>,
     screenshot: Option<PathBuf>,
     screenshot_keys: Vec<Keystroke>,
     screenshot_input: String,
@@ -595,11 +621,34 @@ fn a_dock_click_before_the_app_finished_launching_opens_no_window(cx: &mut gpui:
     });
 }
 
+/// windowImpl.ts: a hidden extension test window uses the saved bounds alone. Restoring
+/// fullscreen or maximizing can order the window front even if it starts hidden.
+fn hide_test_window(options: &mut WindowOptions) {
+    options.show = false;
+    options.focus = false;
+    options.window_bounds = options.window_bounds.map(|state| WindowBounds::Windowed(state.get_bounds()));
+}
+
+#[test]
+fn hidden_windows_keep_their_bounds_without_showing_or_taking_focus() {
+    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
+    for state in [WindowBounds::Windowed(bounds), WindowBounds::Maximized(bounds), WindowBounds::Fullscreen(bounds)] {
+        let mut options = WindowOptions { window_bounds: Some(state), focus: true, show: true, ..Default::default() };
+        hide_test_window(&mut options);
+        assert!(!options.show && !options.focus);
+        assert!(matches!(options.window_bounds, Some(WindowBounds::Windowed(frame)) if frame == bounds));
+    }
+}
+
 /// windowsMainService.ts `openInBrowserWindow`: a window with its own settings, storage, trust, extension host and
 /// workbench, as each reference window has.
 pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
     let (prepared, ui) = prepare_window(request, cx)?;
     let (mut options, minimized, simple_full_screen) = window_options(&prepared, ui, cx);
+    let hidden = cx.has_global::<launch::HiddenWindowMode>();
+    if hidden {
+        hide_test_window(&mut options);
+    }
     // windowImpl.ts `setFullScreen`: restore the window first so GPUI does not open a native full-screen Space.
     let enters_simple_full_screen = match options.window_bounds {
         Some(WindowBounds::Fullscreen(bounds)) if simple_full_screen => {
@@ -621,7 +670,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
             workbench
         })
     })?;
-    if minimized {
+    if minimized && !hidden {
         window.update(cx, |_, window, _| window.minimize_window())?;
     }
     if enters_simple_full_screen {
@@ -654,7 +703,7 @@ struct PreparedWindow {
     files: workbench::command_line::FilesToOpen,
     development: Option<ExtensionDevelopment>,
     host_debug: ExtensionHostDebug,
-    open_url: Option<String>,
+    open_url: Option<argv::ProtocolUrl>,
     screenshot: Option<PathBuf>,
     screenshot_keys: Vec<Keystroke>,
     screenshot_input: String,
@@ -947,6 +996,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
     workbench.sync_app_icon();
     workbench.apply_proxy_settings();
+    workbench.apply_extensions_request_timeout();
     let window_logs = exthost::session::window_logs_path(&user_data);
     workbench.register_window_log(window_logs.join("renderer.log"));
     let home = home_dir().unwrap_or_default();
@@ -1037,7 +1087,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     workbench.show_release_notes_after_update(args.iter().any(|arg| arg == "--skip-release-notes"), window, cx);
     perf::set_startup_editors(workbench.visible_editor_ids());
     perf::mark("code/didRestoreEditors");
-    if let Some(url) = &open_url {
+    if let Some(url) = open_url {
         workbench.open_protocol_url(url, window, cx);
     }
     let launch = HostLaunch { process: HostProcess::Runtime(runtime), user_data: user_data.clone() };
@@ -1440,7 +1490,7 @@ fn apply_shell_env(force_disable: bool, user_data: &Path) -> Option<String> {
     match shell_env::resolve_shell_env(&env, force_disable, timeout) {
         Some(Ok(resolved)) => {
             for (key, value) in resolved {
-                // SAFETY: the host and the UI start later; the one other thread, `launch` (launch::listen), reads no environment variable.
+                // SAFETY: the host and UI start later. The launch listener and its client workers read no environment variables.
                 unsafe { std::env::set_var(key, value) };
             }
             None
@@ -1461,7 +1511,7 @@ fn apply_shell_env(force_disable: bool, user_data: &Path) -> Option<String> {
 fn use_shared_memory_webview_frames() {
     const FORCE_SHM: &str = "WEBKIT_DMABUF_RENDERER_FORCE_SHM";
     if std::env::var_os(FORCE_SHM).is_none() {
-        // SAFETY: as in `apply_shell_env`: the host and the UI start later; the `launch` thread reads no environment variable.
+        // SAFETY: as in `apply_shell_env`, only launch threads exist and none reads the environment.
         unsafe { std::env::set_var(FORCE_SHM, "1") };
     }
 }

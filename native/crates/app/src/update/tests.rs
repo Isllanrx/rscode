@@ -455,7 +455,8 @@ fn a_cancelled_download_awaiting_proxy_resolution_does_not_overwrite_a_newer_dow
 
     assert!(!service.update(cx, |service, cx| service.set_progress(attempt_a, 123, Some(456), cx)));
 
-    release_a.send(Ok(CurlCommand { command: Command::new(CURL), _config: None })).unwrap();
+    // Even if cancellation regresses, the fixture cannot launch curl or contact a service.
+    release_a.send(Ok(CurlCommand { command: Command::new(bundle.join("missing-curl")), _config: None })).unwrap();
     cx.run_until_parked();
 
     assert!(marker.exists(), "cancelled download A must not clear or overwrite download B's staging folder");

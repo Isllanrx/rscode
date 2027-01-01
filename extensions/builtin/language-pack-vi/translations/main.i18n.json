@@ -19,6 +19,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Bật/tắt chú thích khối quanh các dòng"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Không thể sao chép hình ảnh vào bảng tạm."
+		},
 		"rscode/update": {
 			"downloadCanceled": "Đã hủy tải xuống",
 			"downloadFailed": "Không thể tải xuống bản cập nhật: {0}",
@@ -144,6 +147,9 @@
 			"unsignedDetail": "Cửa hàng này không ký các tiện ích mở rộng của mình: chúng được cài đặt mà không kiểm tra chữ ký, vì vậy một gói bị thay đổi trên đường truyền hoặc tại cửa hàng sẽ được cài đặt mà không bị phát hiện.",
 			"urlPrompt": "Nhập URL của cửa hàng hoặc URL của tệp index.json đã ký",
 			"urlTaken": "Cửa hàng '{0}' có URL này."
+		},
+		"rscode/workbench/problems": {
+			"quickFixStale": "Sửa nhanh không còn khả dụng vì chẩn đoán đã thay đổi."
 		},
 		"rscode/workbench/settingsImport": {
 			"command": "Nhập từ VS Code (Stable hoặc Insiders), Cursor hoặc VSCodium...",

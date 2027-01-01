@@ -28,6 +28,8 @@ const CURL: &str = if cfg!(windows) { "curl" } else { "/usr/bin/curl" };
 
 #[derive(Debug, PartialEq, Eq)]
 enum CurlProxy {
+    /// A PAC or bypass rule chose a direct connection, even if the environment names a proxy.
+    Direct,
     /// Let curl read its matching environment proxy directly (preserving credentials and implicit default port).
     UseEnv,
     /// Pass `--proxy <url>` for settings overrides or WinHTTP/PAC proxies.
@@ -65,7 +67,7 @@ impl Drop for CurlConfigFile {
 
 fn format_proxy_authorization_config(authorization: &str) -> anyhow::Result<String> {
     let trimmed = authorization.trim();
-    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+    if trimmed.is_empty() || authorization.contains(['\r', '\n', '\0']) {
         bail!("Invalid character in proxy authorization header");
     }
     let escaped = format!("Proxy-Authorization: {trimmed}").replace('\\', "\\\\").replace('"', "\\\"");
@@ -93,34 +95,54 @@ fn apply_curl_proxy(
     proxy_authorization: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<CurlConfigFile>> {
-    match select_curl_proxy(url, resolved, session_rules, env) {
-        Some(CurlProxy::Flag(proxy)) => {
+    match select_curl_proxy(url, resolved, session_rules, env).context("invalid system proxy result")? {
+        CurlProxy::Direct => {
+            // WinHTTP already applied the bypass list. Do not let curl choose a proxy again, even on a redirect.
+            disable_curl_proxy(command);
+            return Ok(None);
+        }
+        CurlProxy::Flag(proxy) => {
             command.args(["--proxy", &proxy]);
-            if let Some(auth) = proxy_authorization {
-                return Ok(Some(attach_proxy_authorization(command, auth)?));
-            }
         }
-        Some(CurlProxy::Env { key, value }) => {
+        CurlProxy::Env { key, value } => {
             command.env(key, value);
-            if let Some(auth) = proxy_authorization {
-                return Ok(Some(attach_proxy_authorization(command, auth)?));
-            }
         }
-        Some(CurlProxy::UseEnv) => {
-            if let Some(auth) = proxy_authorization {
-                return Ok(Some(attach_proxy_authorization(command, auth)?));
-            }
-        }
-        None => {}
+        CurlProxy::UseEnv => {}
     }
-    Ok(None)
+    proxy_authorization.map(|auth| attach_proxy_authorization(command, auth)).transpose()
+}
+
+fn disable_curl_proxy(command: &mut Command) {
+    command.args(["--noproxy", "*"]);
+    for key in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+        command.env_remove(key);
+    }
+}
+
+fn update_protocols(url: &url::Url) -> anyhow::Result<&'static str> {
+    match url.scheme() {
+        "https" => Ok("=https"),
+        "http" if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) => Ok("=http,https"),
+        _ => bail!(localize_args("rscode/update#urlNotHttps", "The update URL must use https: {0}", &[url.as_str()])),
+    }
+}
+
+/// Use flags available in the original Windows system curl. Keep its default certificate and revocation checks.
+fn update_curl_command(url: &url::Url) -> anyhow::Result<Command> {
+    let mut command = Command::new(CURL);
+    // -q must be first to ignore curlrc. Like request/linux.rs, never follow an HTTPS redirect to HTTP.
+    command.args(["-q", "--proto", update_protocols(url)?, "--proto-redir", "=https"]);
+    Ok(command)
 }
 
 fn curl_command(url: &str) -> anyhow::Result<CurlCommand> {
-    let mut command = Command::new(CURL);
+    let parsed = url::Url::parse(url)?;
+    let mut command = update_curl_command(&parsed)?;
     let mut config = None;
-    if cfg!(windows) {
-        command.arg("--ssl-revoke-best-effort");
+    if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        // The loopback feed must stay local, including when a system PAC script is configured.
+        disable_curl_proxy(&mut command);
+    } else if cfg!(windows) {
         let session = exthost::request::current_session_proxy();
         if let Some(resolved) = exthost::request::resolve_proxy(url) {
             let env = |key: &str| std::env::var(key).ok();
@@ -190,6 +212,9 @@ fn matches_env_proxy(selected: &ProxyEndpoint, env_endpoint: &ProxyEndpoint, ses
 }
 
 fn select_curl_proxy(url: &str, resolved: &str, session_rules: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<CurlProxy> {
+    if resolved.split(';').map(str::trim).find(|entry| !entry.is_empty())?.eq_ignore_ascii_case("DIRECT") {
+        return Some(CurlProxy::Direct);
+    }
     let selected = proxy_arg_from_pac_result(resolved)?;
     let selected_endpoint = canonical_proxy_endpoint(&selected);
     let session_endpoint = session_rules.and_then(canonical_proxy_endpoint);
@@ -222,7 +247,7 @@ fn proxy_arg_from_pac_result(resolved: &str) -> Option<String> {
     let first = resolved.split(';').map(str::trim).find(|entry| !entry.is_empty())?;
     let (kind, host) = first.split_once(char::is_whitespace)?;
     let host = host.trim();
-    if host.is_empty() {
+    if host.is_empty() || host.contains(['@', '\r', '\n', '\0']) {
         return None;
     }
     let scheme = match kind.to_ascii_uppercase().as_str() {
@@ -344,10 +369,7 @@ pub fn parse_feed(feed_url: &str, status: u16, body: &[u8], build: &Build) -> an
     };
     let sha256hash = text("sha256hash").filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).with_context(|| localize_args("rscode/update#feedNoHash", "The update feed has no SHA-256 hash", &[]))?;
     let url = url::Url::parse(feed_url)?.join(url)?;
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        bail!(localize_args("rscode/update#urlNotHttps", "The update URL must use https: {0}", &[url.as_str()]));
-    }
+    update_protocols(&url)?;
     let candidate = semver::Version::parse(product_version).with_context(|| localize_args("rscode/update#versionInvalid", "The update's version {0} is not a semantic version", &[product_version]))?;
     let release = match feed.get("release") {
         None => 0,
@@ -362,7 +384,7 @@ pub fn parse_feed(feed_url: &str, status: u16, body: &[u8], build: &Build) -> an
 /// GETs the feed through curl (redirects followed, as a GitHub `releases/latest/download` URL needs): status and body.
 pub fn fetch_feed(url: &str) -> anyhow::Result<(u16, Vec<u8>)> {
     let mut curl_cmd = curl_command(url)?;
-    curl_cmd.command.args(["-sSL", "--max-time", "30", "-w", "\n%{http_code}", url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    curl_cmd.command.args(["-sSL", "--max-time", "30", "-w", "\n%{http_code}", "--url", url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (curl, _job) = exthost::BackgroundJob::spawn_leaf(&mut curl_cmd.command)?;
     let output = curl.wait_with_output()?;
     drop(curl_cmd);
@@ -774,7 +796,7 @@ where
     std::fs::create_dir_all(&staging)?;
     let name = if cfg!(windows) { format!("{}Setup-{}.exe", crate::product::name_short(), update.version) } else { "update.zip".to_owned() };
     let (zip, headers) = (staging.join(name), staging.join("headers"));
-    curl_cmd.command.args(["-fsSL", "--max-time", "3600", "-D"]).arg(&headers).arg("-o").arg(&zip).arg(&update.url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    curl_cmd.command.args(["-fsSL", "--max-time", "3600", "-D"]).arg(&headers).arg("-o").arg(&zip).arg("--url").arg(&update.url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let (mut curl, _job) = exthost::BackgroundJob::spawn_leaf(&mut curl_cmd.command)?;
     let status = loop {
         cx.background_executor().timer(PROGRESS_INTERVAL).await;
@@ -825,6 +847,36 @@ mod win_tests {
     use super::CurlProxy;
 
     #[test]
+    fn update_curl_uses_legacy_flags_and_keeps_https_on_redirects() {
+        let url = url::Url::parse("https://example.invalid/feed").unwrap();
+        let command = super::update_curl_command(&url).unwrap();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, ["-q", "--proto", "=https", "--proto-redir", "=https"]);
+        assert!(super::update_curl_command(&url::Url::parse("http://example.invalid/feed").unwrap()).is_err());
+    }
+
+    #[test]
+    fn system_direct_ignores_all_proxy_variables_and_authorization() {
+        let url = url::Url::parse("https://example.invalid/feed").unwrap();
+        let mut command = super::update_curl_command(&url).unwrap();
+        let keys = ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"];
+        for key in keys {
+            command.env(key, "http://proxy.invalid:8080");
+        }
+        let config = super::apply_curl_proxy(&mut command, url.as_str(), "DIRECT; PROXY fallback.invalid:8080", None, Some("ignored"), &|_| {
+            panic!("a direct connection must not consult proxy variables")
+        })
+        .unwrap();
+        assert!(config.is_none());
+        for key in keys {
+            assert!(command.get_envs().any(|(name, value)| name.to_string_lossy().eq_ignore_ascii_case(key) && value.is_none()), "{key}");
+        }
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.ends_with(&["--noproxy", "*"]));
+        assert!(!args.contains(&"--proxy") && !args.contains(&"-K"));
+    }
+
+    #[test]
     fn pac_results_map_to_curl_proxy_urls() {
         assert_eq!(super::proxy_arg_from_pac_result("DIRECT"), None);
         assert_eq!(super::proxy_arg_from_pac_result("PROXY 127.0.0.1:8080; DIRECT"), Some("http://127.0.0.1:8080".into()));
@@ -842,7 +894,7 @@ mod win_tests {
         let url = "https://github.com/rokartur/rscode/releases/latest/download/win32-x64.json";
         assert_eq!(super::select_curl_proxy(url, "PROXY proxy.corp:8080", Some("http://Proxy.Corp:8080"), &env), Some(CurlProxy::UseEnv));
         assert_eq!(super::select_curl_proxy(url, "PROXY other.corp:3128", Some("http://other.corp:3128"), &env), Some(CurlProxy::Flag("http://other.corp:3128".into())));
-        assert_eq!(super::select_curl_proxy(url, "DIRECT", Some("http://Proxy.Corp:8080"), &env), None);
+        assert_eq!(super::select_curl_proxy(url, "DIRECT", Some("http://Proxy.Corp:8080"), &env), Some(CurlProxy::Direct));
         let http_only = |key: &str| match key {
             "HTTP_PROXY" => Some("http://user:secret@proxy.corp:8080".to_owned()),
             _ => None,

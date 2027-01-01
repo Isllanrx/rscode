@@ -459,6 +459,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_did_exit_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowWillMove:),
+            window_will_move as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowDidMove:),
             window_did_move as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -691,14 +695,14 @@ pub(crate) struct MacWindowState {
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
-    last_left_mouse_down_event: Option<Retained<AnyObject>>,
+    pub(crate) last_left_mouse_down_event: Option<Retained<AnyObject>>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
     native_titlebar_visible: bool,
     traffic_light_frames: Option<TrafficLightFrames>,
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
-    previous_modifiers_changed_event: Option<PlatformInput>,
+    previous_modifiers_changed_event: Option<(Modifiers, Capslock)>,
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
@@ -2755,37 +2759,58 @@ fn get_scale_factor(native_window: *mut AnyObject) -> f32 {
     if factor == 0.0 { 2. } else { factor }
 }
 
-/// Returns whether `window` is one of GPUI's managed windows.
+fn current_modifier_flags() -> NSEventModifierFlags {
+    // SAFETY: AppKit's NSEvent class method returns its modifier flags by value.
+    unsafe { msg_send![class!(NSEvent), modifierFlags] }
+}
+
 fn current_modifiers() -> Modifiers {
-    unsafe {
-        let modifiers: NSEventModifierFlags = msg_send![class!(NSEvent), modifierFlags];
-
-        let control = modifiers.contains(NSEventModifierFlags::Control);
-        let alt = modifiers.contains(NSEventModifierFlags::Option);
-        let shift = modifiers.contains(NSEventModifierFlags::Shift);
-        let command = modifiers.contains(NSEventModifierFlags::Command);
-        let function = modifiers.contains(NSEventModifierFlags::Function);
-
-        Modifiers {
-            control,
-            alt,
-            shift,
-            platform: command,
-            function,
-        }
-    }
+    crate::events::modifiers_from_flags(current_modifier_flags())
 }
 
 fn current_capslock() -> Capslock {
-    unsafe {
-        let modifiers: NSEventModifierFlags = msg_send![class!(NSEvent), modifierFlags];
-
-        Capslock {
-            on: modifiers.contains(NSEventModifierFlags::CapsLock),
-        }
+    Capslock {
+        on: current_modifier_flags().contains(NSEventModifierFlags::CapsLock),
     }
 }
 
+// Both the GPUI view and an embedded view can receive the same FlagsChanged.
+fn modifiers_changed(
+    previous: &mut Option<(Modifiers, Capslock)>,
+    event: &ModifiersChangedEvent,
+) -> bool {
+    let held = (event.modifiers, event.capslock);
+    previous.replace(held) != Some(held)
+}
+
+fn focus_modifier_snapshot(
+    previous: &mut Option<(Modifiers, Capslock)>,
+    flags: NSEventModifierFlags,
+) -> ModifiersChangedEvent {
+    let snapshot = ModifiersChangedEvent {
+        is_snapshot: true,
+        ..crate::events::flags_changed(flags)
+    };
+    *previous = Some((snapshot.modifiers, snapshot.capslock));
+    snapshot
+}
+
+// GPUI may have missed changes while another window or view had keyboard input.
+// Refresh the FlagsChanged cache first, then let the callback reenter the window.
+fn sync_focus_modifiers(window_state: &Rc<Mutex<MacWindowState>>) {
+    let flags = current_modifier_flags();
+    let (snapshot, callback) = {
+        let mut state = window_state.lock();
+        let snapshot = focus_modifier_snapshot(&mut state.previous_modifiers_changed_event, flags);
+        (snapshot, state.event_callback.take())
+    };
+    if let Some(mut callback) = callback {
+        callback(PlatformInput::ModifiersChanged(snapshot));
+        window_state.lock().event_callback = Some(callback);
+    }
+}
+
+/// Returns whether `window` is one of GPUI's managed windows.
 pub(crate) unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     unsafe {
         msg_send![window, isKindOfClass: WINDOW_CLASS]
@@ -3042,6 +3067,17 @@ fn is_ime_input_source_active(_: MainThreadMarker) -> bool {
     }
 }
 
+fn should_send_printable_key_to_ime(keystroke: &Keystroke) -> bool {
+    keystroke
+        .key_char
+        .as_ref()
+        .is_some_and(|key_char| key_char.chars().all(|c| !c.is_control()))
+        && !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && !keystroke.modifiers.function
+        && !keystroke.modifiers.platform
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3102,15 +3138,10 @@ extern "C" fn handle_key_event(
             // multi-stroke keybindings like `jj` from intercepting keys that the IME should compose
             // (e.g. typing 'ji' should produce 'じ', not 'jい'). If the IME doesn't handle the key,
             // it calls `doCommandBySelector:` which routes it back to keybinding matching.
+            // Also exclude Option (alt) so Option/Shift+Option keybindings resolve before
+            // falling back to AppKit text input when a CJK IME input source is active.
             let is_ime_printable_key = !is_composing
-                && key_down_event
-                    .keystroke
-                    .key_char
-                    .as_ref()
-                    .is_some_and(|key_char| key_char.chars().all(|c| !c.is_control()))
-                && !key_down_event.keystroke.modifiers.control
-                && !key_down_event.keystroke.modifiers.function
-                && !key_down_event.keystroke.modifiers.platform
+                && should_send_printable_key_to_ime(&key_down_event.keystroke)
                 && main_thread_marker().is_some_and(is_ime_input_source_active)
                 && with_input_handler(this, |input_handler| {
                     input_handler.query_prefers_ime_for_printable_keys()
@@ -3199,6 +3230,9 @@ extern "C" fn handle_key_event(
 pub(crate) extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Rc::downgrade(&window_state);
+    if crate::fast::composition::continue_window_move(&window_state, native_event) {
+        return;
+    }
     let mut lock = window_state.as_ref().lock();
     if crate::fast::composition::native_event_observed(&lock, native_event) {
         return;
@@ -3347,22 +3381,10 @@ pub(crate) extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_even
                 lock.synthetic_drag_counter += 1;
             }
 
-            PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                modifiers,
-                capslock,
-            }) => {
-                // Only raise modifiers changed event when they have actually changed
-                if let Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: prev_modifiers,
-                    capslock: prev_capslock,
-                })) = &lock.previous_modifiers_changed_event
-                    && prev_modifiers == modifiers
-                    && prev_capslock == capslock
-                {
+            PlatformInput::ModifiersChanged(current) => {
+                if !modifiers_changed(&mut lock.previous_modifiers_changed_event, current) {
                     return;
                 }
-
-                lock.previous_modifiers_changed_event = Some(event.clone());
             }
 
             _ => {}
@@ -3539,6 +3561,11 @@ fn ns_error_description(error: *mut AnyObject) -> String {
     }
 }
 
+extern "C" fn window_will_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    crate::fast::composition::window_move_began(&window_state);
+}
+
 extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
@@ -3681,16 +3708,21 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
 
     executor
         .spawn(async move {
-            let mut lock = window_state.as_ref().lock();
-            if is_active {
-                lock.move_traffic_light();
-            }
-
-            if let Some(mut callback) = lock.activate_callback.take() {
-                drop(lock);
+            let callback = {
+                let mut lock = window_state.lock();
+                if is_active {
+                    lock.move_traffic_light();
+                }
+                lock.activate_callback.take()
+            };
+            if let Some(mut callback) = callback {
                 callback(is_active);
                 window_state.lock().activate_callback = Some(callback);
-            };
+            }
+            // AppKit can keep the GPUI view first responder throughout an app switch.
+            if is_active {
+                sync_focus_modifiers(&window_state);
+            }
         })
         .detach();
 }
@@ -4535,6 +4567,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn focus_snapshot_resets_the_flags_changed_cache_including_caps_lock() {
+        use crate::events::flags_changed;
+
+        let option = NSEventModifierFlags::Option;
+        let caps = NSEventModifierFlags::CapsLock;
+        let mut previous = Some((Modifiers::none(), Capslock::default()));
+
+        // Option was pressed elsewhere. AppKit can repeat the focus state as FlagsChanged.
+        let held = focus_modifier_snapshot(&mut previous, option | caps);
+        assert!(held.is_snapshot && held.modifiers.alt && held.capslock.on);
+        assert!(!modifiers_changed(
+            &mut previous,
+            &flags_changed(option | caps)
+        ));
+        let release = flags_changed(caps);
+        assert!(!release.is_snapshot && !release.modifiers.alt);
+        assert!(modifiers_changed(&mut previous, &release));
+        assert!(modifiers_changed(
+            &mut previous,
+            &flags_changed(NSEventModifierFlags::empty())
+        ));
+
+        // Missing Option up while away must not suppress the next real Option down.
+        let press = flags_changed(option);
+        assert!(modifiers_changed(&mut previous, &press));
+        let neutral = focus_modifier_snapshot(&mut previous, NSEventModifierFlags::empty());
+        assert!(neutral.is_snapshot && !neutral.modifiers.alt);
+        assert!(modifiers_changed(&mut previous, &press));
+        assert!(!press.is_snapshot);
+    }
+
+    #[test]
     fn display_id_for_screen_handles_missing_metadata() {
         assert_eq!(display_id_for_screen(ptr::null_mut::<AnyObject>()), None);
         autoreleasepool(|_| unsafe {
@@ -4580,5 +4644,38 @@ mod tests {
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
         }
+    }
+
+    #[test]
+    fn ime_printable_key_excludes_option_shortcuts() {
+        let plain = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "a".into(),
+            key_char: Some("a".into()),
+        };
+        let shifted = Keystroke {
+            modifiers: Modifiers::shift(),
+            key: "a".into(),
+            key_char: Some("A".into()),
+        };
+        let option_g = Keystroke {
+            modifiers: Modifiers::alt(),
+            key: "g".into(),
+            key_char: Some("©".into()),
+        };
+        let shift_option_o = Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                alt: true,
+                ..Modifiers::none()
+            },
+            key: "o".into(),
+            key_char: Some("Ø".into()),
+        };
+
+        assert!(should_send_printable_key_to_ime(&plain));
+        assert!(should_send_printable_key_to_ime(&shifted));
+        assert!(!should_send_printable_key_to_ime(&option_g));
+        assert!(!should_send_printable_key_to_ime(&shift_option_o));
     }
 }

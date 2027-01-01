@@ -733,6 +733,15 @@ impl Workbench {
 
     /// Opens or activates the notebook's editor; the editor id the host knows it by.
     pub(super) fn show_notebook(&mut self, key: &str, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> NotebookResult {
+        let tab_model_id = self.open_notebook_tab(key, options, window, cx);
+        self.editors_changed(cx);
+        self.update_notebook_cell_status_bars(key, cx);
+        Ok(json!(self.host.notebooks.editor(tab_model_id).expect("synced above").id))
+    }
+
+    /// A cell document can open in a background group. Its caller restores the active group before publishing
+    /// either the notebook or the text editor delta.
+    fn open_notebook_tab(&mut self, key: &str, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> u32 {
         let path = Path::new(key);
         if !self.enter_requested_modal_group(&options["position"], window, cx) {
             self.activate_column(&options["position"], Some((NOTEBOOK_EDITOR_SCHEME, path)));
@@ -777,9 +786,7 @@ impl Workbench {
                 false => window.focus(&self.notebook_views.list_focus, cx),
             }
         }
-        self.editors_changed(cx);
-        self.update_notebook_cell_status_bars(key, cx);
-        Ok(json!(self.host.notebooks.editor(tab_model_id).expect("synced above").id))
+        tab_model_id
     }
 
     /// The notebook editor of every notebook tab; a new tab's editor focuses the first cell.
@@ -799,7 +806,7 @@ impl Workbench {
         let mut opened = Vec::new();
         for (tab_model_id, notebook) in tabs {
             if notebooks.editor(tab_model_id).is_none() {
-                notebooks.editors.push(NotebookEditor { tab_model_id, id: format!("$notebookEditor{tab_model_id}"), notebook, focus: 0, selections: vec![(0, 1)], input_focused: false, visible_ranges: None, cell_list: Default::default() });
+                notebooks.editors.push(NotebookEditor { tab_model_id, id: format!("$notebookEditor{tab_model_id}"), notebook, focus: 0, selections: vec![(0, 1)], input_focused: false, visible_ranges: None, sent_selections: Vec::new(), cell_list: Default::default() });
                 opened.push(tab_model_id);
             }
         }
@@ -833,11 +840,7 @@ impl Workbench {
         self.release_interactives();
         self.interactive_input_changed();
         self.release_notebooks();
-        let visible: Vec<(Option<usize>, u32)> = self
-            .groups_including_modal()
-            .enumerate()
-            .filter_map(|(column, group)| self.editors.group_active_tab(group).filter(|editor| editor.document().scheme == NOTEBOOK_EDITOR_SCHEME).map(|editor| (Some(column), editor.model_id)))
-            .collect();
+        let visible = self.visible_notebook_editors();
         let active = self.editors.active_tab().filter(|editor| editor.document().scheme == NOTEBOOK_EDITOR_SCHEME).map(|editor| editor.model_id);
         let notebooks = &self.host.notebooks;
         let documents: Vec<String> = notebooks.models.iter().map(NotebookModel::uri_string).collect();
@@ -848,11 +851,13 @@ impl Workbench {
         let added_documents: Vec<Value> = notebooks.models.iter().filter(|model| !notebooks.sent_documents.iter().any(|(key, _)| *key == model.uri_string())).map(|model| model.added_data(|cell| self.cell_text(&cell.uri))).collect();
         let removed_editors: Vec<&String> = notebooks.sent_editors.iter().filter(|id| !editor_ids.contains(id)).collect();
         let mut added_editors = Vec::new();
+        let mut added_ids = Vec::new();
         for (column, tab_model_id) in &visible {
             let editor = notebooks.editor(*tab_model_id).expect("synced above");
             if notebooks.sent_editors.contains(&editor.id) {
                 continue;
             }
+            added_ids.push(editor.id.clone());
             let model = notebooks.model(&editor.notebook).expect("an editor shows an open notebook");
             added_editors.push(json!({
                 "id": editor.id,
@@ -890,6 +895,17 @@ impl Workbench {
         notebooks.sent_editors = editor_ids.clone();
         notebooks.sent_active = active_id;
         notebooks.sent_visible = editor_ids;
+        for editor in notebooks.editors.iter_mut().filter(|editor| added_ids.contains(&editor.id)) {
+            editor.sent_selections = editor.selections.clone();
+        }
+    }
+
+    /// The notebook editors that show, each the active tab of its group, with its view column (`editorGroupToColumn`).
+    pub(super) fn visible_notebook_editors(&self) -> Vec<(Option<usize>, u32)> {
+        self.groups_including_modal()
+            .enumerate()
+            .filter_map(|(column, group)| self.editors.group_active_tab(group).filter(|editor| editor.document().scheme == NOTEBOOK_EDITOR_SCHEME).map(|editor| (Some(column), editor.model_id)))
+            .collect()
     }
 
     /// A notebook neither the host holds nor an editor shows is disposed, with its cells' text models.
@@ -1224,7 +1240,7 @@ impl Workbench {
     }
 
     /// Opening a cell's URI as an editor shows its notebook (`vscode.open`, `showTextDocument` of a cell document).
-    pub(super) fn show_notebook_of_cell(&mut self, cell_uri: &Value, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<NotebookResult> {
+    pub(super) fn show_notebook_of_cell(&mut self, cell_uri: &Value, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let (model, index) = self.host.notebooks.cell(cell_uri)?;
         let key = model.uri_string();
         let mut options = options.clone();
@@ -1232,10 +1248,8 @@ impl Workbench {
         if options.get("pinned").is_none() {
             options["pinned"] = json!(true);
         }
-        Some(self.show_notebook(&key, &options, window, cx).map(|_| {
-            // The focused cell's model is what the active code editor edits.
-            self.editors.active().filter(|cell| cell.document().scheme == CELL_SCHEME).map_or(Value::Null, |cell| json!(crate::host_sync::snapshot_id(cell)))
-        }))
+        self.open_notebook_tab(&key, &options, window, cx);
+        Some(key)
     }
 }
 

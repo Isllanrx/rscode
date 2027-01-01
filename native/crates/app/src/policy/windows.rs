@@ -3,7 +3,7 @@
 //! DWORD boolean. The port's registry value name is its `nameShort`, as code.iss names it.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::Value;
 use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
@@ -34,7 +34,7 @@ impl Hive {
 struct PathWatcher {
     watching_hklm: bool,
     watching_hkcu: bool,
-    listeners: Vec<Box<dyn Fn() + Send>>,
+    listeners: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PathWatcher {
@@ -111,17 +111,17 @@ pub(super) fn read_policy(name: &str, kind: Kind) -> Option<Value> {
 
 /// `RegNotifyChangeKeyValue` on `path` in `HKLM` and `HKCU`, retrying any previously missing hive on subsequent
 /// registrations without duplicating an active hive watch; every listener registered for `path` runs on change.
-pub fn watch_policy_changes(path: &str, on_change: impl Fn() + Send + 'static) {
+pub fn watch_policy_changes(path: &str, on_change: impl Fn() + Send + Sync + 'static) {
     let wide_path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     register_watcher(path, on_change, move |key_name, guard| watch_registry_path(&wide_path, &key_name, guard));
 }
 
-fn register_watcher(path: &str, on_change: impl Fn() + Send + 'static, run: impl FnOnce(String, &mut HiveGuard) + Send + 'static) {
+fn register_watcher(path: &str, on_change: impl Fn() + Send + Sync + 'static, run: impl FnOnce(String, &mut HiveGuard) + Send + 'static) {
     let key_name = path.to_ascii_lowercase();
     let missing_hives = {
         let mut watchers = WATCHERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = watchers.entry(key_name.clone()).or_default();
-        entry.listeners.push(Box::new(on_change));
+        entry.listeners.push(Arc::new(on_change));
         let mut missing = Vec::new();
         for hive in Hive::ALL {
             if !entry.is_watching(hive) {
@@ -151,11 +151,14 @@ fn register_watcher(path: &str, on_change: impl Fn() + Send + 'static, run: impl
 }
 
 fn notify_listeners(key_name: &str) {
-    let watchers = WATCHERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = watchers.get(key_name) {
-        for listener in &entry.listeners {
-            listener();
-        }
+    // A listener can register another watcher. Release the registry lock before calling it.
+    let listeners = {
+        let watchers = WATCHERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = watchers.get(key_name) else { return };
+        entry.listeners.clone()
+    };
+    for listener in listeners {
+        listener();
     }
 }
 
@@ -237,7 +240,6 @@ mod tests {
 
     #[test]
     fn failed_watcher_setup_clears_running_and_restarts_without_dropping_listeners() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
@@ -296,7 +298,12 @@ mod tests {
         let _ = release_tx.send(());
 
         let missing = format!(r"Software\RSCodePolicyMissingPath-{}", std::process::id());
-        watch_policy_changes(&missing, || {});
+        register_watcher(&missing, || {}, |_, guard| {
+            // Both opens failed. Simulate the missing hives without consulting the machine's registry.
+            for hive in Hive::ALL {
+                guard.release(hive);
+            }
+        });
         let missing_key = missing.to_ascii_lowercase();
         let deadline = Instant::now() + Duration::from_secs(5);
         while WATCHERS.lock().unwrap().get(&missing_key).is_some_and(|entry| entry.watching_hklm || entry.watching_hkcu) {
@@ -307,7 +314,6 @@ mod tests {
 
     #[test]
     fn partial_hive_setup_retries_missing_hive_without_duplicating_active_hive() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};

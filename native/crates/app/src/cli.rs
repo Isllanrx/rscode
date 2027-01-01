@@ -86,6 +86,11 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
             }
         };
     }
+    // A rejected protocol launch has no window to release a wait marker.
+    if parsed.flag("wait") && let Err(error) = parsed.protocol_url() {
+        eprintln!("{error}");
+        return 0;
+    }
     let mut argv = args.to_vec();
     if parsed.flag("transient") {
         match add_transient_dirs(&mut argv) {
@@ -130,7 +135,12 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
             Err(_) => {}
         }
     }
-    let shows_output = parsed.flag("verbose") || parsed.flag("status");
+    // Without a display the app can only forward to a running instance or report a startup error.
+    #[cfg(target_os = "linux")]
+    let missing_display = crate::missing_display();
+    #[cfg(not(target_os = "linux"))]
+    let missing_display = false;
+    let shows_output = missing_display || parsed.flag("verbose") || parsed.flag("status");
     let mut child = match spawn_app(&argv, shows_output) {
         Ok(child) => child,
         Err(error) => {
@@ -152,7 +162,10 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
         let _ = reader.join();
     }
     if shows_output {
-        let _ = child.wait();
+        let status = child.wait();
+        if missing_display {
+            return status.ok().and_then(|status| status.code()).unwrap_or(1);
+        }
     }
     0
 }
@@ -408,34 +421,42 @@ fn stdin_has_data_within(timeout: Duration) -> bool {
 pub fn route_stdio_to_console() {
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
-    let redirected = |id: STD_HANDLE| {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let saved = ids.map(|id| {
         // SAFETY: GetStdHandle takes a handle id and returns a handle or null; no pointers pass.
         let handle = unsafe { GetStdHandle(id) };
-        !handle.is_null() && handle != INVALID_HANDLE_VALUE
-    };
-    let out_redirected = redirected(STD_OUTPUT_HANDLE);
-    let err_redirected = redirected(STD_ERROR_HANDLE);
-    if out_redirected && err_redirected {
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle)
+    });
+    route_console_handles(
+        saved,
+        // SAFETY: AttachConsole takes a process id constant and no pointers.
+        || unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 },
+        || {
+            let name: Vec<u16> = "CONOUT$".encode_utf16().chain([0]).collect();
+            // SAFETY: `name` is NUL-terminated UTF-16, alive for the call. Security and template arguments may be null.
+            let console = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+            (console != INVALID_HANDLE_VALUE).then_some(console)
+        },
+        |index, handle| {
+            // SAFETY: a saved process handle or the open console handle. Both live for the rest of the process.
+            unsafe { SetStdHandle(ids[index], handle) };
+        },
+    );
+}
+
+/// AttachConsole can replace all three standard handles. Restore every inherited file or pipe even if opening
+/// CONOUT$ failed. Only missing output streams use the new console handle.
+#[cfg(any(windows, test))]
+fn route_console_handles<H: Copy>(saved: [Option<H>; 3], attach: impl FnOnce() -> bool, open_console: impl FnOnce() -> Option<H>, mut set: impl FnMut(usize, H)) {
+    let [input, output, error] = saved;
+    if (output.is_some() && error.is_some()) || !attach() {
         return;
     }
-    // SAFETY: AttachConsole takes a process id constant; no pointers pass.
-    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
-        return;
-    }
-    let name: Vec<u16> = "CONOUT$".encode_utf16().chain([0]).collect();
-    // SAFETY: `name` is NUL-terminated UTF-16, alive for the call; the security and template arguments may be null.
-    let console = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
-    if console == INVALID_HANDLE_VALUE {
-        return;
-    }
-    // SAFETY: a console handle that lives until the process ends; only non-redirected handles are routed.
-    unsafe {
-        if !out_redirected {
-            SetStdHandle(STD_OUTPUT_HANDLE, console);
-        }
-        if !err_redirected {
-            SetStdHandle(STD_ERROR_HANDLE, console);
+    let console = open_console();
+    for (index, handle) in [input, output.or(console), error.or(console)].into_iter().enumerate() {
+        if let Some(handle) = handle {
+            set(index, handle);
         }
     }
 }
@@ -464,6 +485,34 @@ fn terminal_columns() -> usize {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn attaching_to_the_parent_console_preserves_redirected_handles() {
+        for (saved, console, expected) in [
+            ([Some(1), Some(2), None], Some(4), [1, 2, 4]),
+            ([None, None, Some(3)], Some(4), [0, 4, 3]),
+            ([None, Some(2), None], None, [0, 2, 0]),
+            ([None, None, None], Some(4), [0, 4, 4]),
+        ] {
+            let handles = std::cell::Cell::new(saved.map(|handle| handle.unwrap_or_default()));
+            super::route_console_handles(
+                saved,
+                || {
+                    handles.set([0; 3]);
+                    true
+                },
+                || console,
+                |index, handle| {
+                    let mut current = handles.get();
+                    current[index] = handle;
+                    handles.set(current);
+                },
+            );
+            assert_eq!(handles.get(), expected);
+        }
+        super::route_console_handles([None, Some(2), Some(3)], || panic!("already redirected"), || unreachable!(), |_, _| unreachable!());
+        super::route_console_handles([None, Some(2), None], || false, || unreachable!(), |_, _| unreachable!());
+    }
 
     #[test]
     fn chcp_output_maps_to_the_windows_terminal_encoding() {

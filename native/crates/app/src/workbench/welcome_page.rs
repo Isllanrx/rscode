@@ -20,6 +20,7 @@ use super::layout::Part;
 use super::markdown_document::Sanitizer;
 use super::opener::{OpenOptions, Target};
 use super::search_view::SideBarView;
+use super::webview_panels::GpuiFocus;
 use crate::commands::Outcome;
 use crate::editor::TextDocument;
 use crate::quick_input::{Entry, Item, Kind, QuickInput};
@@ -75,6 +76,7 @@ struct MediaWebview {
     /// The `checked-on` expressions of a markdown media and the ones last posted as holding.
     checked_on: Vec<String>,
     enabled: Option<Vec<String>>,
+    gpui_focus: GpuiFocus,
 }
 
 impl Workbench {
@@ -309,7 +311,7 @@ impl Workbench {
     /// corners rounded where the editor card's are exposed (gettingStartedFocusOutline.ts, 1.150.0). The page fills its
     /// group below the tabs, so only the bottom corners can meet the card's.
     fn welcome_focus_outline(&self) -> Div {
-        let rounded = self.editor_groups.part == super::editor_groups::MAIN_PART && !self.compact_density();
+        let rounded = self.editor_groups.part == super::editor_groups::MAIN_PART && self.modern_ui() && !self.compact_density();
         let [_, _, inner_bottom_right, inner_bottom_left] = self.editor_groups.drawing_inner_corners;
         let radius = px(super::editor_view::PART_CONTENT_RADIUS);
         self.focus_outline().debug_selector(|| "welcome-focus-outline".into()).when(rounded && !inner_bottom_right, |outline| outline.rounded_br(radius)).when(rounded && !inner_bottom_left, |outline| outline.rounded_bl(radius))
@@ -1348,12 +1350,12 @@ impl Workbench {
     /// The box the step media webview is placed over.
     fn welcome_media_area(&self) -> Div {
         // `place` unhides the view: a covered one stays hidden.
-        let view = self.welcome.media.as_ref().filter(|_| !self.webview_covered()).map(|media| media.webview.view());
+        let view = self.welcome.media.as_ref().filter(|_| !self.webview_covered()).map(|media| media.webview.placement(&self.notifications.overlay, None));
         div().size_full().child(
             canvas(
                 move |bounds, window, cx| {
                     if let Some(view) = &view {
-                        webview::place(view, window, bounds, cx);
+                        view.place(window, bounds, cx);
                     }
                 },
                 |_, _, _, _| {},
@@ -1365,7 +1367,8 @@ impl Workbench {
 
 // The step media webview (gettingStartedDetailsRenderer.ts).
 impl Workbench {
-    /// Runs each render: the selected step's svg, markdown or video media has its webview while the page shows it.
+    /// Runs each render: the selected step's svg, markdown or video media has its webview while the page shows it,
+    /// and the webview gives the keyboard back once GPUI focused one of its own elements.
     fn update_welcome_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wide = f32::from(self.welcome.size.get().width) > 950.;
         let step = self.welcome.step.clone().filter(|_| wide && self.welcome_page_active() && self.welcome.category.is_some());
@@ -1375,13 +1378,17 @@ impl Workbench {
             return;
         };
         let covered = self.webview_covered();
+        let focused = window.focused(cx);
         let theme = self.theme.settings_id.clone();
         if let Some(shown) = &mut self.welcome.media
             && shown.step == step
             && shown.theme == theme
         {
+            let focus_moved = shown.gpui_focus.moved(&focused);
             if covered {
                 shown.webview.hide();
+            } else if focus_moved {
+                shown.webview.release_keyboard();
             }
             self.post_enabled_context_keys(window);
             return;
@@ -1394,7 +1401,7 @@ impl Workbench {
         webview.send("styles", webview::theme_data(&self.theme, &label, &self.setting("editor"), self.setting("accessibility.underlineLinks") == true, self.is_motion_reduced()));
         let allow_scripts = !matches!(media, Media::Svg { .. });
         webview.send("content", json!({ "contents": html, "title": "", "options": { "allowMultipleAPIAcquire": false, "allowScripts": allow_scripts, "allowForms": false }, "state": Value::Null, "cspSource": "'self' https://*.vscode-cdn.net", "confirmBeforeClose": "keyboardOnly" }));
-        self.welcome.media = Some(MediaWebview { step, theme, webview, checked_on, enabled: None });
+        self.welcome.media = Some(MediaWebview { step, theme, webview, checked_on, enabled: None, gpui_focus: GpuiFocus(focused) });
         self.post_enabled_context_keys(window);
     }
 

@@ -1,5 +1,5 @@
-//! The proxy requests of MainThreadWorkspace: `$loadCertificates` (requestService.ts `loadCertificates`, the macOS
-//! keychain certificates proxyResolver.ts adds to the host's TLS connections), `$resolveProxy` and
+//! The proxy requests of MainThreadWorkspace: `$loadCertificates` (requestService.ts `loadCertificates`, the system
+//! certificates proxyResolver.ts adds to the host's TLS connections), `$resolveProxy` and
 //! `$lookupKerberosAuthorization` (exthost::request), and `$lookupAuthorization` (auth.ts `ProxyAuthService`:
 //! credentials for a proxy that answered 407, with window.ts's proxy login dialog).
 
@@ -53,7 +53,7 @@ pub enum Resolution {
 }
 
 impl Workbench {
-    /// `$loadCertificates`: read off the UI thread, answered when `security` is done.
+    /// `$loadCertificates`: query the system store off the UI thread.
     pub(crate) fn load_certificates(&self, cx: &mut gpui::Context<Self>) -> Outcome {
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.background_executor()
@@ -336,25 +336,22 @@ fn configured_proxy_credentials(proxy_setting: &str, env: &dyn Fn(&str) -> Optio
 
 /// @vscode/proxy-agent `loadSystemCertificates` without `http.systemCertificatesNode`, the only case the extension
 /// host asks the window (proxyResolver.ts `loadAdditionalCertificates`): `readMacCaCertificates` on macOS,
-/// CryptoAPI `ROOT`/`CA` stores on Windows, then `filterExpiredCertificates`.
+/// trusted TLS roots from CryptoAPI on Windows.
 fn read_system_ca_certificates() -> Vec<String> {
-    let now = chrono::Utc::now().naive_utc();
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         let Ok(output) = std::process::Command::new("/usr/bin/security").args(["find-certificate", "-a", "-p"]).output() else { return Vec::new() };
-        unexpired_certificates(&String::from_utf8_lossy(&output.stdout), now)
+        unexpired_certificates(&String::from_utf8_lossy(&output.stdout), chrono::Utc::now().naive_utc())
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(windows, not(test)))]
     {
         crate::win32::system_root_certificates_der()
             .into_iter()
-            .filter(|der| is_unexpired_der(der, now))
-            .map(|der| format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----", base64::engine::general_purpose::STANDARD.encode(&der)))
+            .map(|der| format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----", base64::engine::general_purpose::STANDARD.encode(der)))
             .collect()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(any(test, not(any(target_os = "macos", windows))))]
     {
-        let _ = now;
         Vec::new()
     }
 }
@@ -370,12 +367,7 @@ fn unexpired_certificates(dump: &str, now: chrono::NaiveDateTime) -> Vec<String>
 fn is_unexpired(pem: &str, now: chrono::NaiveDateTime) -> bool {
     let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
     let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body.trim()) else { return false };
-    is_unexpired_der(&der, now)
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn is_unexpired_der(der: &[u8], now: chrono::NaiveDateTime) -> bool {
-    let Some((tag, not_after)) = certificate_not_after(der) else { return false };
+    let Some((tag, not_after)) = certificate_not_after(&der) else { return false };
     let text = String::from_utf8_lossy(not_after);
     let text = match tag {
         // UTCTime: years 50 to 99 are 19xx (RFC 5280 4.1.2.5.1).
@@ -387,7 +379,7 @@ fn is_unexpired_der(der: &[u8], now: chrono::NaiveDateTime) -> bool {
 
 /// The `notAfter` time of a DER certificate, with its tag: Certificate > TBSCertificate > [version], serialNumber,
 /// signature, issuer, validity.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", test))]
 fn certificate_not_after(der: &[u8]) -> Option<(u8, &[u8])> {
     let (_, certificate, _) = der_element(der)?;
     let (_, mut tbs, _) = der_element(certificate)?;
@@ -405,7 +397,7 @@ fn certificate_not_after(der: &[u8]) -> Option<(u8, &[u8])> {
 }
 
 /// One DER element: its tag, its content and the bytes after it.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", test))]
 fn der_element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = bytes.split_first()?;
     let (&first, mut rest) = rest.split_first()?;

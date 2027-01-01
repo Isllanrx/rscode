@@ -47,8 +47,8 @@ fn read_layout_info() -> Value {
 }
 
 /// `GetKeyMapImpl`: per DOM code with a Windows scan code, its virtual key (`VKeyToStr`) and four characters.
-/// Cached per thread HKL (`GetKeyboardLayout(0)`), and skipped while a dead key is pending so `ToUnicode`
-/// neither consumes the user's dead key nor combines it into unrelated entries such as `KeyA`.
+/// Cached by the calling thread's HKL. Null means a pending dead key deferred the read. The caller must retry
+/// before recording the new layout as installed.
 pub fn current_raw_mapping() -> Value {
     static READ: Mutex<Option<(usize, Value)>> = Mutex::new(None);
     // SAFETY: reads the calling thread's active layout handle.
@@ -62,7 +62,7 @@ pub fn current_raw_mapping() -> Value {
     // SAFETY: a table lookup of the calling thread's layout.
     let clear_scan_code = unsafe { MapVirtualKeyW(VK_DECIMAL.into(), MAPVK_VK_TO_VSC) };
     if has_pending_dead_key(clear_scan_code) {
-        return read.as_ref().map(|(_, mapping)| mapping.clone()).unwrap_or_else(|| Value::Object(Map::new()));
+        return Value::Null;
     }
     let mut result = Map::new();
     for (code, scan_code) in WINDOWS_SCAN_CODES {
@@ -240,6 +240,10 @@ mod tests {
     fn raw_mapping_reads_space_and_key_a() {
         let mapping = current_raw_mapping();
         assert_eq!(mapping["Space"]["value"], " ");
-        assert_eq!(mapping["KeyA"]["vkey"], "VK_A");
+        // fr.win.ts: the physical KeyA is VK_Q on AZERTY. The runner's input language is not fixed.
+        // SAFETY: a table lookup of the calling thread's layout, with no pointers.
+        let key = unsafe { MapVirtualKeyW(0x001e, MAPVK_VSC_TO_VK) };
+        assert_ne!(key, 0);
+        assert_eq!(mapping["KeyA"]["vkey"], vkey_name(key));
     }
 }

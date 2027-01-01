@@ -259,23 +259,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
+        let (ready_tx, ready_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (tx2, mut rx2) = futures::channel::mpsc::unbounded();
         let attempts_second = attempts.clone();
         MONITOR.subscribe_with(tx2, move || {
             attempts_second.fetch_add(1, Ordering::SeqCst);
             MONITOR.broadcast(true);
+            ready_tx.send(()).unwrap();
             let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
-        assert_eq!(futures::executor::block_on(futures::StreamExt::next(&mut rx1)), Some(true));
-        assert_eq!(futures::executor::block_on(futures::StreamExt::next(&mut rx2)), Some(true));
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(rx1.try_recv().unwrap());
+        assert!(rx2.try_recv().unwrap());
 
         let (tx3, mut rx3) = futures::channel::mpsc::unbounded();
         let attempts_third = attempts.clone();
         MONITOR.subscribe_with(tx3, move || {
             attempts_third.fetch_add(1, Ordering::SeqCst);
         });
-        assert_eq!(futures::executor::block_on(futures::StreamExt::next(&mut rx3)), Some(true));
+        assert!(rx3.try_recv().unwrap());
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         let _ = release_tx.send(());
     }

@@ -6,11 +6,21 @@ use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::Digest;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, FILETIME, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+#[cfg(not(test))]
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
+use windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE;
+#[cfg(not(test))]
 use windows_sys::Win32::Security::Credentials::{
-    CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_ENTERPRISE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
+    CRED_PERSIST_ENTERPRISE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject};
+
+// Keep even the MainThreadSecretState end-to-end test off the user's Credential Manager.
+#[cfg(test)]
+pub(super) use tests::accounts;
+#[cfg(test)]
+use tests::{delete_raw, read_raw, write_raw};
 
 const CHUNK_COMMENT_PREFIX: &str = "rscode-chunks:";
 const MAX_READ_RETRIES: usize = 3;
@@ -177,8 +187,9 @@ fn set_with(
         return Ok(());
     }
     let next_gen = next_generation(previous.map(|prev| prev.generation));
-    let parts: Vec<&[u8]> = bytes.chunks(max).collect();
-    for (index, part) in parts.iter().enumerate() {
+    let parts = bytes.chunks(max);
+    let count = parts.len();
+    for (index, part) in parts.enumerate() {
         if let Err(error) = write(&chunk_target(service, account, next_gen, index), account, None, part) {
             for written in 0..index {
                 let _ = delete(&chunk_target(service, account, next_gen, written));
@@ -186,9 +197,9 @@ fn set_with(
             return Err(error);
         }
     }
-    let comment = format!("{CHUNK_COMMENT_PREFIX}{}:{next_gen}", parts.len());
+    let comment = format!("{CHUNK_COMMENT_PREFIX}{count}:{next_gen}");
     if let Err(error) = write(&primary, account, Some(&comment), &[]) {
-        for index in 0..parts.len() {
+        for index in 0..count {
             let _ = delete(&chunk_target(service, account, next_gen, index));
         }
         return Err(error);
@@ -241,6 +252,7 @@ fn delete_locked_with(
 
 /// keytar's `findCredentials`: the user name of every credential whose target starts with `<service>/` (keytar's
 /// filter `<service>*` also matches services that start with this one).
+#[cfg(not(test))]
 pub fn accounts(service: &str) -> Result<Vec<String>> {
     let filter = wide(&format!("{service}/*"));
     let mut count = 0;
@@ -271,6 +283,7 @@ pub fn accounts(service: &str) -> Result<Vec<String>> {
     Ok(accounts)
 }
 
+#[cfg(not(test))]
 fn read_raw(target: &str) -> Result<Option<(Option<ChunkHeader>, Vec<u8>)>> {
     let target = wide(target);
     let mut credential = std::ptr::null_mut::<CREDENTIALW>();
@@ -289,6 +302,7 @@ fn read_raw(target: &str) -> Result<Option<(Option<ChunkHeader>, Vec<u8>)>> {
     Ok(Some(result))
 }
 
+#[cfg(not(test))]
 fn write_raw(target: &str, user_name: &str, comment: Option<&str>, bytes: &[u8]) -> Result<()> {
     let mut target = wide(target);
     let mut user_name = wide(user_name);
@@ -314,6 +328,7 @@ fn write_raw(target: &str, user_name: &str, comment: Option<&str>, bytes: &[u8])
     }
 }
 
+#[cfg(not(test))]
 fn delete_raw(target: &str) -> Result<bool> {
     let target = wide(target);
     // SAFETY: `target` is NUL-terminated UTF-16, alive for the call.
@@ -323,6 +338,7 @@ fn delete_raw(target: &str) -> Result<bool> {
     }
 }
 
+#[cfg(not(test))]
 fn not_found_as<T>(value: T) -> Result<T> {
     let error = Error::last_os_error();
     match error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
@@ -331,6 +347,7 @@ fn not_found_as<T>(value: T) -> Result<T> {
     }
 }
 
+#[cfg(not(test))]
 unsafe fn blob_bytes(credential: &CREDENTIALW) -> Vec<u8> {
     if credential.CredentialBlobSize == 0 || credential.CredentialBlob.is_null() {
         return Vec::new();
@@ -339,6 +356,7 @@ unsafe fn blob_bytes(credential: &CREDENTIALW) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(credential.CredentialBlob, credential.CredentialBlobSize as usize) }.to_vec()
 }
 
+#[cfg(not(test))]
 unsafe fn from_wide(text: *const u16) -> String {
     // SAFETY: the caller passes a NUL-terminated string, read up to its NUL.
     let length = (0..).take_while(|&index| unsafe { *text.add(index) } != 0).count();
@@ -359,11 +377,33 @@ mod tests {
 
     type MockStore = Arc<Mutex<HashMap<String, (Option<ChunkHeader>, Vec<u8>)>>>;
 
+    thread_local! {
+        static STORE: MockStore = MockStore::default();
+    }
+
+    pub(crate) fn accounts(service: &str) -> Result<Vec<String>> {
+        let prefix = format!("{service}/");
+        STORE.with(|store| Ok(store.lock().unwrap().keys().filter_map(|target| target.strip_prefix(&prefix).map(str::to_owned)).collect()))
+    }
+
+    pub(super) fn read_raw(target: &str) -> Result<Option<(Option<ChunkHeader>, Vec<u8>)>> {
+        STORE.with(|store| mock_read(store, target))
+    }
+
+    pub(super) fn write_raw(target: &str, user_name: &str, comment: Option<&str>, bytes: &[u8]) -> Result<()> {
+        STORE.with(|store| mock_write(store, target, user_name, comment, bytes))
+    }
+
+    pub(super) fn delete_raw(target: &str) -> Result<bool> {
+        STORE.with(|store| mock_delete(store, target))
+    }
+
     fn mock_read(store: &MockStore, target: &str) -> Result<Option<(Option<ChunkHeader>, Vec<u8>)>> {
         Ok(store.lock().unwrap().get(target).cloned())
     }
 
     fn mock_write(store: &MockStore, target: &str, _user_name: &str, comment: Option<&str>, bytes: &[u8]) -> Result<()> {
+        assert!(bytes.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize);
         let header = comment.and_then(parse_chunk_header);
         store.lock().unwrap().insert(target.to_owned(), (header, bytes.to_vec()));
         Ok(())
@@ -403,6 +443,28 @@ mod tests {
         assert!(delete(&service, account).unwrap());
         assert_eq!(get(&service, account).unwrap(), None);
         assert!(read_raw(&chunk_target(&service, account, gen3, 0)).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_chunk_or_header_write_keeps_the_previous_generation() {
+        let service = "RSCodeWriteFailure";
+        let account = "token";
+        let original = "A".repeat(CRED_MAX_CREDENTIAL_BLOB_SIZE as usize + 1);
+        let replacement = "B".repeat(original.len());
+        set(service, account, &original).unwrap();
+        for failed_write in [1, 2] {
+            let mut index = 0;
+            let result = set_locked_with(service, account, &replacement, read_raw, |target, user, comment, bytes| {
+                if index == failed_write {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                index += 1;
+                write_raw(target, user, comment, bytes)
+            }, delete_raw);
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(get(service, account).unwrap().as_deref(), Some(original.as_str()));
+            STORE.with(|store| assert_eq!(store.lock().unwrap().len(), 3, "the failed replacement left orphan chunks"));
+        }
     }
 
     #[test]
