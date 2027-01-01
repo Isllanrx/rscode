@@ -262,9 +262,12 @@ fn resource_path(resource: &Resource) -> PathBuf {
 }
 
 /// A resource's path with `root` spelled as the provider spells it: resourceTree.ts `extUri.relativePath` ignores the
-/// case of a Windows root, then keys the folders below by their exact names.
+/// case of a Windows root on disk, then keys the folders below by their exact names.
 pub(super) fn rooted_path(root: &Path, resource: &Resource) -> PathBuf {
     let path = resource_path(resource);
+    if resource.uri["scheme"] != "file" {
+        return path;
+    }
     files::strip_prefix_platform(&path, root).map_or(path, |relative| root.join(relative))
 }
 
@@ -495,6 +498,8 @@ mod tests {
         let (root, other) = if cfg!(windows) { (Path::new(r"C:\Repo"), "/c:/repo/Src/a.ts") } else { (Path::new("/Repo"), "/repo/Src/a.ts") };
         let below = if cfg!(windows) { root.join(r"Src\a.ts") } else { PathBuf::from(other) };
         assert_eq!(rooted_path(root, &resource(other)), below);
+        let virtual_resource = Resource { uri: json!({ "scheme": "memfs", "path": "/repo/src/b" }), ..Resource::default() };
+        assert_eq!(rooted_path(Path::new("/Repo"), &virtual_resource), Path::new("/repo/src/b"));
         let parent = if cfg!(windows) { "/c:/repo/src/../lib/a.ts" } else { "/Repo/src/../lib/a.ts" };
         assert_eq!(folder_resources(&root.join("src/../lib"), &[rooted_path(root, &resource(parent))]), [0]);
     }

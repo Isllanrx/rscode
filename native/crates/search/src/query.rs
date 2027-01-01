@@ -235,8 +235,7 @@ fn common_query(folders: &[PathBuf], options: &Value, setting: Setting) -> Query
         folder_queries: folders.iter().map(|folder| folder_query_for_root(folder, options, setting, include_folder_name)).collect(),
         include_pattern,
         exclude_pattern,
-        // queryBuilder.ts `ignorePathCasing`: macOS and Windows ignore path case unless the caller overrides it.
-        ignore_glob_case: options["ignoreGlobCase"].as_bool().unwrap_or(!cfg!(target_os = "linux")),
+        ignore_glob_case: options["ignoreGlobCase"] == true,
         max_results: options["maxResults"].as_u64().map(|max| max as usize),
         ..Query::default()
     }
@@ -351,11 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn ignore_glob_case_defaults_from_platform_and_relative_path_handles_case() {
+    fn globs_match_case_unless_the_caller_ignores_it_and_relative_path_handles_case() {
         let query = file_query(&[PathBuf::from("/w")], &json!({}), &settings);
-        assert_eq!(query.ignore_glob_case, !cfg!(target_os = "linux"));
-        let explicit = file_query(&[PathBuf::from("/w")], &json!({ "ignoreGlobCase": false }), &settings);
-        assert!(!explicit.ignore_glob_case);
+        assert!(!query.ignore_glob_case);
+        let explicit = file_query(&[PathBuf::from("/w")], &json!({ "ignoreGlobCase": true }), &settings);
+        assert!(explicit.ignore_glob_case);
         assert_eq!(relative_path(Path::new("/W/Repo"), Path::new("/w/repo/src/a.rs"), true).as_deref(), Some("src/a.rs"));
         assert_eq!(relative_path(Path::new("/W/Repo"), Path::new("/w/repo/src/a.rs"), false), None);
         assert_eq!(relative_path(Path::new("/w/café"), Path::new("/w/CAFÉ/a.rs"), true).as_deref(), Some("a.rs"));

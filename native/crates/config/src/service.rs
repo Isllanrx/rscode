@@ -1002,6 +1002,9 @@ fn write_user_data_file_using(
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return write(path, content);
     }
+    // diskFileSystemProvider.ts `createResourceLock`: two windows that save one file share its temporary file.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let temporary = PathBuf::from(format!("{}.vsctmp", path.display()));
     write(&temporary, content).inspect_err(|_| {
         let _ = std::fs::remove_file(&temporary);
