@@ -1644,6 +1644,38 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_writes_of_one_file_each_publish_their_own_bytes() {
+        let dir = std::env::temp_dir().join(format!("config-atomic-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("settings.json");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for content in [b"first", b"other"] {
+                let (file, start) = (&file, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    write_user_data_file_using(
+                        file,
+                        content,
+                        |temporary, bytes| {
+                            std::fs::write(temporary, bytes)?;
+                            // Without the lock the other write replaces the temporary file here.
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            Ok(())
+                        },
+                        |temporary, target| {
+                            assert_eq!(std::fs::read(temporary)?, content);
+                            std::fs::rename(temporary, target)
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rename_with_retry_recovers_from_transient_windows_errors_and_stops_when_exhausted() {
         let mut attempts = 0usize;
         let mut sleeps = Vec::new();
