@@ -61,6 +61,9 @@ pub struct ExtensionEditor {
     feature_columns: RefCell<Option<(&'static str, Vec<ColumnWidths>)>>,
     /// The page, which scrolls when its header takes more than half of it (`layoutPage`), and its header, as last drawn.
     page: ScrollHandle,
+    /// The Details tab's side panel and the Features tab's body, which scroll on their own.
+    details_scroll: ScrollHandle,
+    feature_scroll: ScrollHandle,
     page_bounds: Rc<Cell<Bounds<Pixels>>>,
     header_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -211,7 +214,7 @@ impl Workbench {
             self.editors.open(document, preview);
             let source_model = self.editors.active_tab().expect("opened the extension tab").model_id;
             self.extension_editors.retain(|editor| editor.path != path);
-            self.extension_editors.push(ExtensionEditor { id, path: path.clone(), source_model, gallery: extension.gallery, tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default() });
+            self.extension_editors.push(ExtensionEditor { id, path: path.clone(), source_model, gallery: extension.gallery, tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), details_scroll: ScrollHandle::new(), feature_scroll: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default() });
         }
         self.editors_changed(cx);
         self.load_extension_markdown(&path, Tab::Details, window, cx);
@@ -369,14 +372,24 @@ impl Workbench {
     }
 
     pub(super) fn extension_page_handle(&self, group: u32) -> ScrollHandle {
+        self.group_extension_editor(group).map(|editor| editor.page.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn extension_body_handle(&self, group: u32) -> ScrollHandle {
+        match self.group_extension_editor(group) {
+            Some(editor) if editor.tab == Tab::Features => editor.feature_scroll.clone(),
+            Some(editor) => editor.details_scroll.clone(),
+            None => ScrollHandle::new(),
+        }
+    }
+
+    fn group_extension_editor(&self, group: u32) -> Option<&ExtensionEditor> {
         // A wheel may arrive from the last frame of a group that has since closed.
         if group != self.editors.id && self.editors.group(group).is_none() {
-            return ScrollHandle::new();
+            return None;
         }
-        self.editors.group_active_tab(group).and_then(|tab| {
-            let doc = tab.document();
-            self.extension_editors.iter().find(|editor| doc.is(EXTENSION_EDITOR_SCHEME, &editor.path)).map(|editor| editor.page.clone())
-        }).unwrap_or_default()
+        let doc = self.editors.group_active_tab(group)?.document();
+        self.extension_editors.iter().find(|editor| doc.is(EXTENSION_EDITOR_SCHEME, &editor.path))
     }
 
     /// A press back in GPUI can refocus the same handle before the README reports `did-focus`. Release the
@@ -774,7 +787,7 @@ impl Workbench {
             .min_w_0()
             .flex()
             .child(div().flex_1().min_w_0().max_w(gpui::relative(0.75)).mx_auto().h_full().flex().child(self.extension_markdown_area(surface, webview, &editor.readme, &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#noReadme"), "No README available."))))
-            .child(div().w(gpui::relative(0.25)).min_w(px(175.)).h_full().child(self.additional_details(surface, extension, cx)))
+            .child(div().w(gpui::relative(0.25)).min_w(px(175.)).h_full().child(self.additional_details(surface, extension, &editor.details_scroll, cx)))
     }
 
     /// A markdown tab: the webview placed over an empty box, or the no-content text.
@@ -805,7 +818,7 @@ impl Workbench {
     }
 
     /// `AdditionalDetailsWidget`: Installation, Marketplace, Categories and Resources.
-    fn additional_details(&self, surface: TextSurface, extension: &Extension, cx: &mut Context<Self>) -> Div {
+    fn additional_details(&self, surface: TextSurface, extension: &Extension, scroll: &ScrollHandle, cx: &mut Context<Self>) -> Div {
         let mut sections: Vec<Div> = Vec::new();
         let rows = |title: &str, entries: Vec<(std::borrow::Cow<'static, str>, String, bool)>| {
             let mut info = div().flex().flex_col();
@@ -898,7 +911,7 @@ impl Workbench {
             content = content.child(section.when(index > 0, |section| section.pt(px(16.))).pb(px(16.)).when(index + 1 < count, |section| section.border_b_1().border_color(gpui::rgba(0x80808038))));
         }
         // extensionEditor.ts `renderAdditionalDetails`: a DomScrollableElement with the default options.
-        div().h_full().flex().flex_col().child(self.dom_scrollable("additional-details", None, content, cx).flex_1())
+        div().h_full().flex().flex_col().child(self.scroll_box("additional-details", ListId::ExtensionBody(self.editors.id), Some(scroll), content, cx).flex_1())
     }
 
     /// Features (extensionFeaturesTab.ts): the contributed features on the left, the selected one's table or markdown on the right.
@@ -959,7 +972,7 @@ impl Workbench {
         let content = div().relative().debug_selector(|| "feature-content".into()).child(super::panel::size_tracker(editor.feature_content.clone())).child(content);
         let detail = div().id("feature-detail").p(px(12.)).flex().flex_col().child(div().text_size(px(15.6)).pb(px(12.)).child(label.into_owned())).child(content);
         // extensionFeaturesTab.ts `ExtensionFeatureView`: the body in a DomScrollableElement with the default options.
-        let detail = self.dom_scrollable("feature-detail", None, detail, cx).flex_1();
+        let detail = self.scroll_box("feature-detail", ListId::ExtensionBody(self.editors.id), Some(&editor.feature_scroll), detail, cx).flex_1();
         div().flex_1().min_w_0().flex().child(list).child(detail)
     }
 }
@@ -1531,6 +1544,31 @@ mod tests {
             }
             workbench.extension_editors[0].webview.as_mut().unwrap().view = recorded;
         });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two pages that share a scroll position measure it in turn, and windows of different sizes then never stop drawing.
+    #[gpui::test]
+    fn each_visible_page_scrolls_its_own_body(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = two_extension_pages("extension-body-scroll", cx);
+        for tab in [Tab::Details, Tab::Features] {
+            workbench.update(cx, |workbench, cx| {
+                for editor in &mut workbench.extension_editors {
+                    editor.tab = tab;
+                }
+                for extension in &mut workbench.extensions_viewlet.installed {
+                    std::sync::Arc::make_mut(&mut extension.description)["activationEvents"] = json!(["onLanguage:rust"]);
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| {
+                let groups = workbench.part_groups(MAIN_PART);
+                let bodies = [0, 1].map(|index| workbench.list_scroller(ListId::ExtensionBody(groups[index])).bounds());
+                assert!(bodies[0].size.width > px(0.) && bodies[0].right() <= bodies[1].left(), "{tab:?}: {bodies:?}");
+            });
+        }
+        run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
