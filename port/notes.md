@@ -1224,7 +1224,7 @@ Findings of the files, workspace and SCM rows (ui-pairs in `port/fixtures/ui-pai
 
 ## Milestone 24: Windows build (branch worktree-m24-windows)
 
-- Upstream `src/vs/base/node/pfs.ts::renameWithRetry` retries transient Windows rename errors until its deadline. The port limits access and sharing errors to five retries. Background backups in `app/src/backups.rs::rename_cancellable_with` wait 10, 20, 30, 40 and 50 ms, releasing the cancellation lock between attempts. Synchronous text backups at hot exit and `storage/src/state.rs::save_atomic` yield between attempts so the UI thread never sleeps through the backoff.
+- Upstream `src/vs/base/node/pfs.ts::renameWithRetry` retries transient Windows rename errors until its deadline. The port limits access and sharing errors to five retries. Backup writers in `app/src/backups.rs::rename_cancellable_with` and the state worker in `storage/src/state.rs::retry` wait 10, 20, 30, 40 and 50 ms between attempts. They release the cancellation or queue lock before waiting. Hot exit joins the writes off the UI thread and checks the live working copies again before allowing shutdown.
 
 - Windows system setup (rscode#567): both scopes use upstream `build/win32/code.iss` semantics with distinct RSCode AppIds. System setup registers in HKLM, does not launch the editor from an elevated installer, and opens the normal download page for updates, like the ZIP; only user setup writes an installer feed. Both installers reject a destination that already contains a different scope or unrecognized RSCode build. The current signing workflow builds x64; arm64 needs its own packaged inputs and signing run.
 

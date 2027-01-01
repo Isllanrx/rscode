@@ -113,6 +113,28 @@ fn empty_window_backups_are_the_registered_folders_with_backups() {
     std::fs::remove_dir_all(&user_data).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn a_locked_text_backup_retries_after_the_destination_is_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let home = home("busy-text");
+    let resource = untitled("Untitled-1");
+    write(&home, &resource, "", None, b"before").unwrap();
+    let path = backup_path(&home, &resource, "");
+    // FILE_SHARE_READ | FILE_SHARE_WRITE allows reading but prevents a rename over this file.
+    let mut lock = Some(std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap());
+    let mut delays = Vec::new();
+    let written = write_with(&home, &resource, "", None, b"after", None, |delay| {
+        delays.push(delay);
+        drop(lock.take());
+    }).unwrap();
+    assert!(written);
+    assert_eq!(delays, [std::time::Duration::from_millis(10)]);
+    assert_eq!(resolve(&path).unwrap().content, b"after");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn rename_cancellable_releases_mutex_during_backoff_and_rechecks_cancellation() {
     let cancelled = Mutex::new(false);

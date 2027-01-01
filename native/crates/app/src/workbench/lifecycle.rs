@@ -246,7 +246,14 @@ pub(crate) fn watch_app_quit(cx: &App) {
         if cx.windows().into_iter().any(|handle| handle.downcast::<Workbench>().is_some()) {
             save_windows_state(cx);
         }
-        async { storage::flush_all() }
+        let executor = cx.background_executor().clone();
+        async move {
+            // Keep the existing SQLite close semantics even if a database lock lasts longer than
+            // GPUI's shutdown timeout. Only the JSON retry waits on the background executor.
+            let state = executor.spawn(async { storage::state::flush_all() });
+            storage::flush_databases();
+            state.await;
+        }
     }).detach();
 }
 
@@ -369,8 +376,9 @@ async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reaso
     futures::future::join_all(auto_saves).await;
     // `joinBackups`: a backup still being written lands before this one or the discard below.
     let Ok((text, documents)) = workbench.update(cx, |workbench, _| {
+        workbench.stop_obsolete_serializers();
         let backups = &mut workbench.lifecycle.backups;
-        (backups.text_operations(), backups.take_operations())
+        (backups.text_operations(), backups.custom_operations())
     }) else { return false };
     futures::future::join(futures::future::join_all(text), futures::future::join_all(documents)).await;
     enum Shutdown<T> {
@@ -394,11 +402,12 @@ async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reaso
     match plan {
         Ok(Shutdown::Backup(documents)) => {
             let custom = documents.await;
-            // Editing remains possible while an extension serializes a notebook. Take the final
-            // text snapshots and check every document together, without yielding between them.
+            // Capture changes made during serialization, then recheck every working copy together
+            // after the last background write. A later edit must veto this shutdown.
+            let Ok(text) = workbench.update(cx, |workbench, cx| workbench.backup_before_shutdown(cx)) else { return false };
+            text.await;
             let backed_up = workbench.update(cx, |workbench, _| {
-                let text = workbench.backup_before_shutdown();
-                text && custom.is_some_and(|versions| workbench.document_backups_current(&versions))
+                workbench.text_backups_current() && custom.is_some_and(|versions| workbench.document_backups_current(&versions))
             });
             matches!(backed_up, Ok(false)) && backup_failed(workbench, reason, cx).await
         }

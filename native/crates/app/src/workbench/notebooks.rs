@@ -16,7 +16,7 @@ use gpui::{AsyncApp, Context, WeakEntity, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
-use super::backup_tracker::NotebookWrite;
+use super::backup_tracker::DocumentWrite;
 use super::host_requests::uri_parts;
 use super::notebook_editor::CellReveal;
 use crate::backups;
@@ -220,9 +220,10 @@ impl Workbench {
         let content = options.get("content").filter(|content| !content.is_null()).cloned();
         // The untitled model stays until it is disposed: a save as lets it go (`replace_notebook_editor`).
         self.host.notebooks.held.push(notebook::uri_string(&uri));
+        let start = self.extension_host_starts;
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
-            let created = resolve_notebook(&workbench, cx, uri.clone(), view_type, content, false).await;
+            let created = resolve_notebook(&workbench, cx, uri.clone(), view_type, content, false, start).await;
             let _ = sender.send(created.map(|_| uri));
         })
         .detach();
@@ -239,9 +240,14 @@ impl Workbench {
         // `BoundModelReferenceCollection.add`: the host's reference goes after three minutes.
         self.host.notebooks.held.push(key.clone());
         let expiring = key.clone();
+        let start = self.extension_host_starts;
         cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(HOST_REFERENCE_AGE).await;
             let _ = workbench.update(cx, |workbench, cx| {
+                // The next host may hold a fresh reference to the same URI.
+                if !workbench.is_current_host(start) {
+                    return;
+                }
                 let held = &mut workbench.host.notebooks.held;
                 if let Some(index) = held.iter().position(|held| *held == expiring) {
                     held.remove(index);
@@ -255,9 +261,13 @@ impl Workbench {
         }
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
-            let result = resolve_notebook(&workbench, cx, uri.clone(), view_type, None, false).await;
+            let result = resolve_notebook(&workbench, cx, uri.clone(), view_type, None, false, start).await;
             if result.is_err() {
-                let _ = workbench.update(cx, |workbench, _| workbench.host.notebooks.held.retain(|held| *held != key));
+                let _ = workbench.update(cx, |workbench, _| {
+                    if workbench.is_current_host(start) {
+                        workbench.host.notebooks.held.retain(|held| *held != key);
+                    }
+                });
             }
             let _ = sender.send(result.map(|_| uri));
         })
@@ -442,8 +452,8 @@ impl Workbench {
             return receiver;
         };
         let snapshot = model.snapshot(|cell| self.cell_text(&cell.uri));
-        let instance = model.instance_id;
-        let (uri, view_type, version) = (model.uri.clone(), model.view_type.clone(), model.version_id);
+        let (instance, snapshot_version) = (model.instance_id, model.snapshot_version_id);
+        let (uri, view_type) = (model.uri.clone(), model.view_type.clone());
         let key = key.to_owned();
         cx.spawn(async move |workbench, cx| {
             let bytes = notebook_to_data(&workbench, cx, &view_type, snapshot, false).await;
@@ -456,7 +466,7 @@ impl Workbench {
             };
             let _ = workbench.update(cx, |workbench, cx| {
                 let Some(model) = workbench.host.notebooks.model_mut(&key).filter(|model| written && model.instance_id == instance) else { return };
-                if model.version_id == version && model.needs_backup() {
+                if model.snapshot_version_id == snapshot_version && model.needs_backup() {
                     let dirty = model.dirty;
                     model.dirty = false;
                     model.modified = false;
@@ -464,7 +474,7 @@ impl Workbench {
                     if dirty {
                         workbench.host.send("ExtHostNotebookDocuments", "$acceptDirtyStateChanged", vec![uri.clone(), json!(false)]);
                     }
-                } else if workbench.lifecycle.backups.save_covers_notebook_write(model, version) {
+                } else if workbench.lifecycle.backups.save_covers_notebook_write(model, snapshot_version) {
                     workbench.discard_notebook_backup(&uri, &view_type);
                 }
                 workbench.host.send("ExtHostNotebookDocuments", "$acceptModelSaved", vec![uri]);
@@ -500,7 +510,7 @@ impl Workbench {
             false => uri_parts(&model.uri).map(|(_, path)| path).unwrap_or_default(),
         };
         let snapshot = model.snapshot(|cell| self.cell_text(&cell.uri));
-        let (instance, version) = (model.instance_id, model.version_id);
+        let (instance, snapshot_version) = (model.instance_id, model.snapshot_version_id);
         let (source, view_type, untitled) = (model.uri.clone(), model.view_type.clone(), model.uri["scheme"] == "untitled");
         let picked = self.pick_file_to_save(suggested, cx);
         let key = key.to_owned();
@@ -518,7 +528,7 @@ impl Workbench {
             };
             if written {
                 let _ = workbench.update(cx, |workbench, cx| {
-                    if workbench.host.notebooks.model(&key).is_some_and(|model| model.instance_id == instance && model.version_id == version) {
+                    if workbench.host.notebooks.model(&key).is_some_and(|model| model.instance_id == instance && model.snapshot_version_id == snapshot_version) {
                         workbench.replace_notebook_editor(&key, &source, untitled, &target, &view_type, cx);
                     }
                 });
@@ -569,7 +579,7 @@ impl Workbench {
             true => notebook::repl_working_copy_type_id(&view_type),
             false => notebook::working_copy_type_id(&view_type),
         };
-        let Some(NotebookWrite { cancelled, stop_serializer, done }) = self.lifecycle.backups.start_notebook_write(model) else {
+        let Some(DocumentWrite { cancelled, stop_serializer, done }) = self.lifecycle.backups.start_notebook_write(model) else {
             let _ = sender.send(None);
             return receiver;
         };
@@ -694,9 +704,13 @@ impl Workbench {
             self.host.send("ExtHostNotebookDocuments", "$acceptDirtyStateChanged", vec![uri, json!(false)]);
             return;
         }
+        let start = self.extension_host_starts;
         cx.spawn(async move |workbench, cx| {
             let Ok(data) = read_notebook(&workbench, cx, &uri, &view_type).await else { return };
             let _ = workbench.update(cx, |workbench, cx| {
+                if !workbench.is_current_host(start) {
+                    return;
+                }
                 let key = notebook::uri_string(&uri);
                 let Some(model) = workbench.host.notebooks.model_mut(&key).filter(|model| model.instance_id == instance) else { return };
                 let edits = reset_edits(model, &data);
@@ -768,8 +782,13 @@ impl Workbench {
             self.host.notebooks.held.push(key.clone());
         }
         cx.spawn_in(window, async move |workbench, cx| {
+            // Startup queues restores before the first host is started. Capture its id when resolution begins.
+            let Ok(start) = workbench.read_with(cx, |workbench, _| workbench.extension_host_starts) else { return };
             let result = resolve_notebook_data(&workbench, cx, &uri, &view_type, None, false).await;
             let shown = workbench.update_in(cx, |workbench, window, cx| {
+                if !workbench.is_current_host(start) {
+                    return Err(serialized_error("Canceled"));
+                }
                 let shown = result.and_then(|data| show(workbench, &uri, &view_type, &key, Some(data), window, cx));
                 if opening {
                     workbench.host.notebooks.held.retain(|held| *held != key);
@@ -1094,12 +1113,13 @@ impl Workbench {
         }
         let picked = self.show_kernel_picker(false, window, cx);
         let key = key.to_owned();
+        let start = self.extension_host_starts;
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             if let Outcome::Pending(picked) = picked {
                 let _ = picked.await;
             }
-            let Ok(outcome) = workbench.update(cx, |workbench, cx| workbench.run_cells_on_kernel(&key, started, cx)) else { return };
+            let Ok(Some(outcome)) = workbench.update(cx, |workbench, cx| workbench.is_current_host(start).then(|| workbench.run_cells_on_kernel(&key, started, cx))) else { return };
             let _ = sender.send(match outcome {
                 Outcome::Ready(result) => result,
                 Outcome::Pending(pending) => pending.await.unwrap_or(Ok(Value::Null)),
@@ -1142,11 +1162,15 @@ impl Workbench {
         }
         let executed = self.host.call("ExtHostNotebookKernels", "$executeCells", vec![json!(kernel.handle), uri, json!(valid)]);
         let key = key.to_owned();
+        let start = self.extension_host_starts;
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let result = executed.await.unwrap_or(Ok(Value::Null));
             // Executions the kernel never confirmed are completed.
             let _ = workbench.update(cx, |workbench, cx| {
+                if !workbench.is_current_host(start) {
+                    return;
+                }
                 for handle in valid {
                     if workbench.host.notebooks.kernels.state(&key, handle) == Some(ExecutionState::Unconfirmed) {
                         workbench.complete_cell_execution(&key, handle, &json!({}), cx);
@@ -1191,20 +1215,23 @@ impl Workbench {
         let arg = |index: usize| args.get(index).unwrap_or(&null);
         let handle = arg(0).as_u64().unwrap_or_default();
         match method {
-            "$addKernel" => {
-                for association in self.host.notebooks.kernels.add(handle, arg(1)) {
-                    self.host.send("ExtHostNotebookKernels", "$acceptNotebookAssociation", association_args(&association));
+            "$addKernel" | "$removeKernel" => {
+                let associations = match method {
+                    "$addKernel" => self.host.notebooks.kernels.add(handle, arg(1)),
+                    _ => self.host.notebooks.kernels.remove(handle),
+                };
+                // NotebookKernelService.registerKernel rebinds open models only. A remembered binding
+                // can name a document the previous host alone held and the new host never received.
+                for association in associations {
+                    let key = notebook::uri_string(&association.notebook);
+                    if self.host.notebooks.sent_documents.iter().any(|(sent, _)| *sent == key) {
+                        self.host.send("ExtHostNotebookKernels", "$acceptNotebookAssociation", association_args(&association));
+                    }
                 }
                 Outcome::done()
             }
             "$updateKernel" => {
                 self.host.notebooks.kernels.update(handle, arg(1));
-                Outcome::done()
-            }
-            "$removeKernel" => {
-                for association in self.host.notebooks.kernels.remove(handle) {
-                    self.host.send("ExtHostNotebookKernels", "$acceptNotebookAssociation", association_args(&association));
-                }
                 Outcome::done()
             }
             "$receiveVariable" => {
@@ -1405,8 +1432,12 @@ impl Workbench {
                 let held = key.clone();
                 let (sender, receiver) = oneshot::channel();
                 cx.spawn_in(window, async move |workbench, cx| {
-                    let resolved = resolve_notebook(&workbench, cx, resource.clone(), "jupyter-notebook".into(), None, true).await;
+                    let Ok(start) = workbench.read_with(cx, |workbench, _| workbench.extension_host_starts) else { return };
+                    let resolved = resolve_notebook(&workbench, cx, resource.clone(), "jupyter-notebook".into(), None, true, start).await;
                     let shown = workbench.update_in(cx, |workbench, window, cx| {
+                        if !workbench.is_current_host(start) {
+                            return Err(serialized_error("Canceled"));
+                        }
                         let shown = match resolved {
                             Ok(_) => match workbench.show_repl(resource, options, window, cx) {
                                 Outcome::Ready(shown) => shown,
@@ -1634,10 +1665,13 @@ async fn resolve_notebook_data(workbench: &WeakEntity<Workbench>, cx: &mut Async
 /// `NotebookEditorModelResolverService.resolve`: the model of `uri`, created from `content` (dirty), its backup
 /// (dirty) or its resource. A REPL editor's (`repl`, `viewType: 'repl'`) has the `notebook/<type>/repl` working
 /// copy and, untitled without `interactiveWindow.promptToSaveOnClose`, is a scratchpad (ReplEditorInput).
-async fn resolve_notebook(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, uri: Value, view_type: String, content: Option<Value>, repl: bool) -> NotebookResult {
+async fn resolve_notebook(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, uri: Value, view_type: String, content: Option<Value>, repl: bool, start: u32) -> NotebookResult {
     let (data, dirty) = resolve_notebook_data(workbench, cx, &uri, &view_type, content, repl).await?;
     workbench
         .update(cx, |workbench, cx| {
+            if !workbench.is_current_host(start) {
+                return Err(serialized_error("Canceled"));
+            }
             let created = workbench.host.notebooks.model(&notebook::uri_string(&uri)).is_none();
             workbench.add_notebook(uri.clone(), &view_type, &data, dirty, cx);
             if repl && created {
@@ -1647,7 +1681,7 @@ async fn resolve_notebook(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, 
                 model.scratchpad = scratchpad;
                 model.dirty &= !scratchpad;
             }
+            Ok(Value::Null)
         })
-        .map_err(canceled)?;
-    Ok(Value::Null)
+        .map_err(canceled)?
 }

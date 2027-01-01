@@ -66,6 +66,7 @@ pub fn backup_path(home: &Path, resource: &Uri, type_id: &str) -> PathBuf {
 
 /// `backup`: the preamble with the meta (left out when the preamble would get too long), then the content,
 /// written to a temporary file that replaces the backup.
+#[cfg(test)]
 pub fn write(home: &Path, resource: &Uri, type_id: &str, meta: Option<&Value>, content: &[u8]) -> std::io::Result<()> {
     write_with(home, resource, type_id, meta, content, None, std::thread::sleep).map(|_| ())
 }
@@ -73,13 +74,7 @@ pub fn write(home: &Path, resource: &Uri, type_id: &str, meta: Option<&Value>, c
 /// Serialize only the final rename with cancellation. Once cancelled, the tracker can
 /// remove the previous backup without waiting for the temporary file to finish writing.
 pub fn write_cancellable(home: &Path, resource: &Uri, type_id: &str, meta: Option<&Value>, content: &[u8], cancelled: Option<&Mutex<bool>>) -> std::io::Result<bool> {
-    // The tracker supplies a cancellation flag to background snapshots. Its synchronous hot-exit
-    // snapshot has no cancellation flag and must not sleep on the UI thread.
-    let pause = |delay| match cancelled {
-        Some(_) => std::thread::sleep(delay),
-        None => std::thread::yield_now(),
-    };
-    write_with(home, resource, type_id, meta, content, cancelled, pause)
+    write_with(home, resource, type_id, meta, content, cancelled, std::thread::sleep)
 }
 
 fn write_with(home: &Path, resource: &Uri, type_id: &str, meta: Option<&Value>, content: &[u8], cancelled: Option<&Mutex<bool>>, pause: impl FnMut(std::time::Duration)) -> std::io::Result<bool> {

@@ -88,6 +88,8 @@ pub struct Paths {
 pub struct Profiles {
     pub profiles_home: PathBuf,
     profiles_cache_home: PathBuf,
+    /// Only allocated if startup could not read the initial profiles and associations.
+    retry_load: Option<Box<Paths>>,
     /// The default profile first, then the stored ones.
     persisted: Vec<Profile>,
     transient: Vec<Profile>,
@@ -160,7 +162,20 @@ impl Profiles {
                 empty_windows.insert(window.clone(), id.to_string());
             }
         }
-        Profiles { profiles_home, profiles_cache_home, persisted, transient: Vec::new(), empty_windows, transient_empty_windows: BTreeMap::new() }
+        let retry_load = state.read_failed().then(|| Box::new(paths.clone()));
+        Profiles { profiles_home, profiles_cache_home, retry_load, persisted, transient: Vec::new(), empty_windows, transient_empty_windows: BTreeMap::new() }
+    }
+
+    /// A workspace association rewrites the whole profile list. Never publish a partial
+    /// startup snapshot or clean its folders. A later locked edit to a loaded list is safe.
+    pub fn ensure_loaded(&mut self, state: &FileStorage) -> Result<(), String> {
+        if let Some(paths) = &self.retry_load {
+            if state.read_failed() {
+                return Err("Cannot read the profile list. Try again when storage.json is available.".into());
+            }
+            *self = Self::load(state, paths);
+        }
+        Ok(())
     }
 
     pub fn default_profile(&self) -> &Profile {
@@ -174,6 +189,7 @@ impl Profiles {
 
     /// `createTransientProfile`: named `Temp <n>` after the highest `Temp <n>` so far.
     pub fn create_transient_profile(&mut self, workspace: Option<&WorkspaceId>, state: &mut FileStorage) -> Result<(Profile, Change), String> {
+        self.ensure_loaded(state)?;
         let mut index = 0;
         for profile in self.persisted.iter().chain(&self.transient) {
             let number = profile.name.split_once("Temp ").and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
@@ -190,6 +206,7 @@ impl Profiles {
 
     /// `createProfile`: creates the profile's folder; a persistent profile's name must be unique.
     pub fn create_profile(&mut self, id: &str, name: &str, mut options: Options, workspace: Option<&WorkspaceId>, state: &mut FileStorage) -> Result<(Profile, Change), String> {
+        self.ensure_loaded(state)?;
         if name.is_empty() {
             return Err("Name of the profile is mandatory and must be of type `string`".into());
         }
@@ -213,6 +230,7 @@ impl Profiles {
     /// `updateProfile`: a profile's name, icon, flags or workspaces; giving workspaces to one profile takes them
     /// from the others. The default profile only takes workspaces.
     pub fn update_profile(&mut self, id: &str, options: UpdateOptions, state: &mut FileStorage) -> Result<(Profile, Change), String> {
+        self.ensure_loaded(state)?;
         let Some(profile) = self.find(id).cloned() else { return Err(format!("Profile '{id}' does not exist")) };
         let mut updated = Vec::new();
         for existing in self.persisted.iter().chain(&self.transient) {
@@ -250,6 +268,7 @@ impl Profiles {
 
     /// `removeProfile`: drops the profile and its cache folder; its folder goes on the next `clean_up`.
     pub fn remove_profile(&mut self, id: &str, state: &mut FileStorage) -> Result<Change, String> {
+        self.ensure_loaded(state)?;
         let Some(profile) = self.find(id).cloned() else { return Err(format!("Profile '{id}' does not exist")) };
         if profile.is_default {
             return Err("Cannot remove default profile".into());
@@ -264,6 +283,7 @@ impl Profiles {
 
     /// `setProfileForWorkspace`.
     pub fn set_profile_for_workspace(&mut self, workspace: &WorkspaceId, id: &str, state: &mut FileStorage) -> Result<Change, String> {
+        self.ensure_loaded(state)?;
         let Some(profile) = self.find(id).cloned() else { return Err(format!("Profile '{id}' does not exist")) };
         match workspace {
             WorkspaceId::Uri(uri) => {
@@ -284,6 +304,9 @@ impl Profiles {
 
     /// `unsetWorkspace`.
     pub fn unset_workspace(&mut self, workspace: &WorkspaceId, transient: bool, state: &mut FileStorage) -> Change {
+        if self.ensure_loaded(state).is_err() {
+            return Change::default();
+        }
         match workspace {
             WorkspaceId::Uri(uri) => {
                 let Some(profile) = self.profile_for_workspace(workspace).cloned() else { return Change::default() };
@@ -300,6 +323,9 @@ impl Profiles {
 
     /// `resetWorkspaces`.
     pub fn reset_workspaces(&mut self, state: &mut FileStorage) -> Change {
+        if self.ensure_loaded(state).is_err() {
+            return Change::default();
+        }
         self.empty_windows.clear();
         self.transient_empty_windows.clear();
         let updated: Vec<Profile> = self.persisted.iter().chain(&self.transient).map(|profile| Profile { workspaces: None, ..profile.clone() }).collect();
@@ -319,6 +345,9 @@ impl Profiles {
 
     /// `cleanUp`: deletes the folders under `profiles` no profile uses, and drops invalid stored profiles.
     pub fn clean_up(&mut self, state: &mut FileStorage) {
+        if self.ensure_loaded(state).is_err() {
+            return;
+        }
         for entry in fs::read_dir(&self.profiles_home).into_iter().flatten().flatten() {
             let path = entry.path();
             let used = self.persisted.iter().chain(&self.transient).any(|profile| {
@@ -339,6 +368,9 @@ impl Profiles {
 
     /// `cleanUpTransientProfiles`: removes the transient profiles no workspace or window uses.
     pub fn clean_up_transient_profiles(&mut self, state: &mut FileStorage) {
+        if self.ensure_loaded(state).is_err() {
+            return;
+        }
         let unused: Vec<String> = self.transient.iter().filter(|profile| !self.is_associated(profile)).map(|profile| profile.id.clone()).collect();
         for id in unused {
             let _ = self.remove_profile(&id, state);

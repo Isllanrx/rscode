@@ -51,7 +51,10 @@ impl MainThreadStorage {
             Some(id) => id.to_owned(),
             None => {
                 let id = generate_uuid();
-                state.set_item(key, Some(Value::String(id.clone())));
+                // Keep a fallback local to this session if the real id might be locked.
+                if !state.read_failed() {
+                    state.set_item(key, Some(Value::String(id.clone())));
+                }
                 id
             }
         };
@@ -136,6 +139,24 @@ fn workspace_storage(user_data: &Path, id: &str) -> std::io::Result<std::path::P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_machine_ids_do_not_replace_ids_hidden_by_a_read_error() {
+        let path = std::env::temp_dir().join(format!("storage-{}", generate_uuid()));
+        std::fs::create_dir(&path).unwrap();
+        let mut storage = MainThreadStorage::in_memory();
+        let mut locked = FileStorage::open(&path);
+        assert!(locked.read_failed());
+        assert!(storage.telemetry_info(&mut locked)["machineId"].as_str().is_some_and(|id| !id.is_empty()));
+        drop(locked);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, br#"{"telemetry.machineId":"machine","telemetry.devDeviceId":"device"}"#).unwrap();
+        storage::state::flush_all();
+        let recovered = storage.telemetry_info(&mut FileStorage::open(&path));
+        assert_eq!(recovered["machineId"], "machine");
+        assert_eq!(recovered["devDeviceId"], "device");
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// rscode#240: workspace.ts `toWorkspaceIdentifier` names an empty window's workspace after its backup folder, so
     /// its workspace state (the editor part's memento, the view states, the layout) is in
