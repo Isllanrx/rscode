@@ -513,11 +513,10 @@ impl Workbench {
     }
 
     /// Record the custom editor snapshots covered by this shutdown attempt.
-    pub(super) fn backup_documents_before_shutdown(&mut self, cx: &mut Context<Self>) -> impl Future<Output = Option<CustomBackups>> + use<> {
+    pub(super) fn backup_documents_before_shutdown(&mut self, cx: &mut Context<Self>) -> impl Future<Output = CustomBackups> + use<> {
         let mut covered = CustomBackups { generation: self.lifecycle.backups.generation, versions: HashMap::new() };
-        let mut custom = Vec::new();
-        let mut notebooks = Vec::new();
-        for (kind, backups) in [(DocumentKind::Custom, &mut custom), (DocumentKind::Notebook, &mut notebooks)] {
+        let mut backups = Vec::new();
+        for kind in [DocumentKind::Custom, DocumentKind::Notebook] {
             self.lifecycle.backups.documents(kind).pending.clear();
             if self.lifecycle.backups.home.is_none() {
                 continue;
@@ -532,8 +531,8 @@ impl Workbench {
             }
         }
         async move {
-            let (custom, _) = futures::future::join(futures::future::join_all(custom), futures::future::join_all(notebooks)).await;
-            custom.iter().all(|backup| matches!(backup, Ok(Some(_)))).then_some(covered)
+            futures::future::join_all(backups).await;
+            covered
         }
     }
 

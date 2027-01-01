@@ -407,7 +407,7 @@ async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reaso
             let Ok(text) = workbench.update(cx, |workbench, cx| workbench.backup_before_shutdown(cx)) else { return false };
             text.await;
             let backed_up = workbench.update(cx, |workbench, _| {
-                workbench.text_backups_current() && custom.is_some_and(|versions| workbench.document_backups_current(&versions))
+                workbench.text_backups_current() && workbench.document_backups_current(&custom)
             });
             matches!(backed_up, Ok(false)) && backup_failed(workbench, reason, cx).await
         }

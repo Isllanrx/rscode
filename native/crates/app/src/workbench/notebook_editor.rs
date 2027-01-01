@@ -398,13 +398,13 @@ impl Workbench {
     fn load_kernel_preloads(&mut self, tab: u32, notebook: &str) -> bool {
         let Some(model) = self.host.notebooks.model(notebook) else { return true };
         let kernel = self.host.notebooks.kernels.matching(&model.view_type, notebook).1.cloned();
-        let had_preloads = |id: &str| self.host.notebooks.kernels.kernels.iter().any(|kernel| kernel.id == id && !kernel.preloads.is_empty());
         let Some(view) = self.notebook_views.views.get_mut(&tab) else { return false };
         let Some(back_layer) = view.webview.as_mut() else { return false };
         if back_layer.kernel == kernel.as_ref().map(|kernel| kernel.id.clone()) {
             return true;
         }
-        if back_layer.kernel.as_deref().is_some_and(had_preloads) {
+        // A host restart clears the kernels first, so the old kernel's own list cannot tell.
+        if !back_layer.preloaded.is_empty() {
             view.webview = None;
             return false;
         }
