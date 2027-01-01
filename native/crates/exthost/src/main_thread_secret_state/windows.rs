@@ -217,12 +217,26 @@ fn delete_locked_with(
     let Some((chunks, _)) = read(&primary)? else {
         return Ok(false);
     };
+    // Unpublish under the same lock as set. A reader that captured the old
+    // header can retry the primary if one of its chunks has disappeared.
+    let removed = delete(&primary)?;
+    let mut cleanup_failed = false;
     if let Some(header) = chunks {
         for index in 0..header.count {
-            delete(&chunk_target(service, account, header.generation, index))?;
+            // Continue after a failed cleanup. One more attempt also reclaims a
+            // chunk whose first delete failed transiently.
+            let name = chunk_target(service, account, header.generation, index);
+            if delete(&name).is_err() && delete(&name).is_err() {
+                cleanup_failed = true;
+            }
         }
     }
-    delete(&primary)
+    if cleanup_failed {
+        // The logical delete committed. Returning an error would suppress the
+        // change event and a retry could no longer report the deletion.
+        eprintln!("[secrets] could not remove all retired credential chunks");
+    }
+    Ok(removed)
 }
 
 /// keytar's `findCredentials`: the user name of every credential whose target starts with `<service>/` (keytar's
@@ -491,6 +505,38 @@ mod tests {
         mock_delete(&store, &chunk_target(service, account, header.generation, 1)).unwrap();
         let error = get_with(service, account, |target| mock_read(&store, target)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn chunk_cleanup_failure_leaves_no_published_header_and_allows_a_new_value() {
+        let store: MockStore = Arc::default();
+        let service = "RSCodeDeleteFailure";
+        let account = "token";
+        let primary = format!("{service}/{account}");
+        let save = |value: &str| set_locked_with(service, account, value,
+            |t| mock_read(&store, t), |t, u, c, b| mock_write(&store, t, u, c, b), |t| mock_delete(&store, t));
+        let original = "A".repeat(CRED_MAX_CREDENTIAL_BLOB_SIZE as usize * 2 + 1);
+        save(&original).unwrap();
+        let header = mock_read(&store, &primary).unwrap().unwrap().0.unwrap();
+        let second = chunk_target(service, account, header.generation, 1);
+        let fail_at = |blocked: &str| {
+            delete_locked_with(service, account, |t| mock_read(&store, t), |target| {
+                if target == blocked {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                mock_delete(&store, target)
+            })
+        };
+
+        assert_eq!(fail_at(&primary).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(get_with(service, account, |t| mock_read(&store, t)).unwrap().as_deref(), Some(original.as_str()));
+        assert!(fail_at(&second).unwrap(), "report the logical deletion once");
+        assert!(!fail_at(&second).unwrap());
+        assert!(get_with(service, account, |t| mock_read(&store, t)).unwrap().is_none());
+        assert_eq!(store.lock().unwrap().len(), 1, "cleanup continued past the failed chunk");
+        assert!(mock_read(&store, &second).unwrap().is_some());
+        save("replacement").unwrap();
+        assert_eq!(get_with(service, account, |t| mock_read(&store, t)).unwrap().as_deref(), Some("replacement"));
     }
 
     #[test]
